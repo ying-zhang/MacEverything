@@ -60,6 +60,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
         setupStatusBar()
     }
 
+    func replaceGlobalShortcut(keyCode: UInt32, modifiers: UInt32) -> Bool {
+        hotkeyManager?.replaceShortcut(keyCode: keyCode, modifiers: modifiers) ?? false
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         return false
     }
@@ -241,7 +245,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
     private func createSearchWindow(presentation: SearchWindowSupport.Presentation) -> NSWindow {
         NSApp.activate(ignoringOtherApps: true)
         let tabTarget = presentation == .tab ? targetSearchWindowForNewTab() : nil
-        let hostingController = NSHostingController(rootView: ContentView().environmentObject(ThemeManager.shared))
+        let inheritedMode = tabTarget.flatMap { SearchViewModel.mode(for: $0) }
+        let hostingController = NSHostingController(rootView: ContentView(initialMode: inheritedMode).environmentObject(ThemeManager.shared))
         let win = NSWindow(contentViewController: hostingController)
         win.styleMask = NSWindow.StyleMask([.titled, .closable, .miniaturizable, .resizable])
         win.setContentSize(NSSize(width: 800, height: 600))

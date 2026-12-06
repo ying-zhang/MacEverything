@@ -154,6 +154,8 @@ struct SearchSyntaxHelpView: View {
 
     private var contentSearchSection: some View {
         SyntaxSection(title: L10n.tr("Content Search")) {
+            SyntaxNote(L10n.tr("Enter a keyword to search indexed file contents"))
+            SyntaxRow("infile:keyword", L10n.tr("Search file contents for keyword"))
             SyntaxRow("content:keyword", L10n.tr("Search file contents for keyword"))
         }
     }

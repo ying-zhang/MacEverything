@@ -954,8 +954,11 @@ std::string HttpServer::handleContentSearch(
 
     for (int attempt = 0; attempt < 3; ++attempt) {
         if (shouldCancel()) return errorResponse(408, "Content search cancelled");
-        uint64_t contentGeneration = contentIndex->mappingGeneration();
-        if ((contentGeneration & 1U) != 0) continue;
+        const auto contentGeneration = contentIndex->waitForStableMapping(shouldCancel);
+        if (!contentGeneration) {
+            if (shouldCancel()) return errorResponse(408, "Content search cancelled");
+            break;
+        }
         uint64_t generation = engine->compactionGeneration();
         auto matches = contentIndex->query(keyword, limit,
             [this](uint32_t, std::string& fullPath) {
@@ -963,7 +966,7 @@ std::string HttpServer::handleContentSearch(
                     (!contentPathFilter_ || contentPathFilter_(fullPath));
             }, shouldCancel);
         if (shouldCancel()) return errorResponse(408, "Content search cancelled");
-        if (contentIndex->mappingGeneration() != contentGeneration) continue;
+        if (contentIndex->mappingGeneration() != *contentGeneration) continue;
 
         std::unordered_map<uint32_t, const ContentMatch*> byIndex;
         std::vector<uint32_t> indices;
@@ -989,7 +992,7 @@ std::string HttpServer::handleContentSearch(
                      << ",\"snippet\":\"" << jsonEscapeString(match.snippet) << "\""
                      << ",\"matchOffset\":" << match.matchOffset << "}";
             });
-        if (!stable || contentIndex->mappingGeneration() != contentGeneration) continue;
+        if (!stable || contentIndex->mappingGeneration() != *contentGeneration) continue;
         json << "],\"count\":" << resultCount << "}";
         return jsonResponse(200, json.str());
     }

@@ -18,16 +18,21 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// Lightweight wrapper exposing a content search result to Swift.
 @interface MEContentResult : NSObject
+@property (nonatomic) NSInteger matchPriority; // 0=both, 1=contents, 2=filename
 @property (nonatomic, readonly) NSString *fileName;
 @property (nonatomic, readonly) NSString *filePath;
 @property (nonatomic, readonly) NSString *snippet;      // matched context with ellipsis
+@property (nonatomic, readonly) uint64_t size;
+@property (nonatomic, readonly) time_t modTime;
 @property (nonatomic, readonly) uint32_t matchOffset;    // byte offset of match in file
 @property (nonatomic, readonly) uint8_t fileType;        // 1=file, 2=dir, 3=symlink, 4=other
 - (instancetype)initWithFileName:(NSString *)fileName
                         filePath:(NSString *)filePath
                          snippet:(NSString *)snippet
                      matchOffset:(uint32_t)matchOffset
-                        fileType:(uint8_t)fileType;
+                        fileType:(uint8_t)fileType
+                            size:(uint64_t)size
+                         modTime:(time_t)modTime;
 @end
 
 /// Highlight hint extracted from the query AST.
@@ -68,6 +73,7 @@ NS_ASSUME_NONNULL_BEGIN
                            excludedPaths:(NSArray<NSString *> *)excludedPaths
                          excludedPatterns:(NSArray<NSString *> *)excludedPatterns
                              contentRoots:(NSArray<NSString *> *)contentRoots
+                   contentRootsUseMainIndex:(BOOL)contentRootsUseMainIndex
                       contentExcludedPaths:(NSArray<NSString *> *)contentExcludedPaths
                               includeHidden:(BOOL)includeHidden
                               includeSystem:(BOOL)includeSystem

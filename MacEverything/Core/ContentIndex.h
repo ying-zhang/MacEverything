@@ -6,11 +6,12 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <mutex>
+#include <optional>
 #include <cstdio>
 #include <functional>
 #include <atomic>
 
-/// A trigram is 3 consecutive lowercase ASCII bytes packed into the low 24 bits of a uint32_t.
+/// A trigram packs three consecutive UTF-8 bytes into the low 24 bits.
 using Trigram = uint32_t;
 
 /// Result of a content search query.
@@ -26,6 +27,11 @@ struct ContentFileInfo {
     uint64_t contentHash;     // simple hash of file content for change detection
     std::vector<Trigram> trigrams; // all trigrams extracted from this file
     time_t lastModTime = 0;   // file modification time for incremental indexing
+    timespec lastChangeTime{}; // populated by a verified read; zero means unavailable
+    bool needsRead = false;    // retry a transient failure even with unchanged timestamps
+
+    // Zero already means the cached timestamp cannot justify skipping a read.
+    time_t cachedModTime() const { return needsRead ? 0 : lastModTime; }
 };
 
 enum ContentIndexUpdate {
@@ -48,9 +54,10 @@ public:
 
     /// Index a single file's content. Reads the file, extracts trigrams, updates inverted index.
     /// Reports whether the entry was unchanged, upserted, or removed after validation.
-    /// If modTime > 0 and matches the stored lastModTime, skips I/O entirely (incremental optimization).
+    /// A scanner observation also validates the status change time before skipping I/O.
     ContentIndexUpdate indexFile(uint32_t fileIndex, const std::string& fullPath,
-                                 time_t modTime = 0);
+                                 time_t modTime = 0, const timespec* observedChangeTime = nullptr,
+                                 bool forceRead = false);
 
     /// Remove a file from the content index.
     void removeFile(uint32_t fileIndex);
@@ -61,15 +68,22 @@ public:
     // --- Querying ---
 
     /// Search for files containing the keyword. Returns matches with snippets.
-    /// The callback receives the stable path captured from ContentFileInfo while
-    /// the index lock is held. It may reject the path or fill it for legacy
-    /// entries that predate path-keyed persistence.
+    /// The resolver receives a stable path copied under the index lock. It
+    /// runs outside that lock and can reject the candidate before file I/O.
     using PathResolver = std::function<bool(uint32_t fileIndex, std::string& fullPath)>;
     std::vector<ContentMatch> query(const std::string& keyword, uint32_t maxResults,
                                     const PathResolver& resolvePath,
-                                    const std::function<bool()>& shouldCancel = {}) const;
+                                    const std::function<bool()>& shouldCancel = {},
+                                    const std::function<bool(uint32_t)>& preferCandidate = {}) const;
 
     // --- Configuration ---
+
+    /// Common plain-text extensions and known extensionless text filenames.
+    static const std::vector<std::string>& defaultExtensions();
+    /// Token enabling arbitrary extensionless files (binary detection still applies).
+    static constexpr const char* extensionlessToken = "__no_extension__";
+    /// Persist an explicitly empty GUI selection, distinct from legacy defaults.
+    static constexpr const char* noFileTypesToken = "__no_file_types__";
 
     /// Set allowed file extensions (lowercase, without dot). Empty disables indexing.
     void setExtensions(const std::vector<std::string>& exts);
@@ -101,10 +115,11 @@ public:
 
     /// Get the ContentFileInfo for a specific file (for WAL serialization).
     bool getFileInfo(uint32_t fileIndex, ContentFileInfo& info) const;
+    std::string indexedFilePath(uint32_t fileIndex) const;
 
     /// Directly insert file info (for WAL replay / load).
     void insertFileInfo(uint32_t fileIndex, uint64_t contentHash, std::vector<Trigram>&& trigrams,
-                        time_t lastModTime = 0, std::string fullPath = {});
+                        time_t lastModTime = 0, std::string fullPath = {}, timespec lastChangeTime = {});
 
     /// Directly remove file info and update inverted index.
     void removeFileInternal(uint32_t fileIndex);
@@ -117,9 +132,17 @@ public:
     void beginFileIndexRemap();
     bool tryBeginFileIndexRemap();
     void endFileIndexRemap();
-    std::shared_lock<std::shared_mutex> acquireFileIndexMappingLease() {
-        return std::shared_lock<std::shared_mutex>(remapMutex_);
+    // Reserve the writer before inspecting metadata. Mark instability only
+    // when the caller actually invalidates or compacts record IDs.
+    std::unique_lock<std::shared_timed_mutex> acquireFileIndexRemapLease() {
+        return std::unique_lock<std::shared_timed_mutex>(remapMutex_);
     }
+    void markFileIndexRemapStarted();
+    void markFileIndexRemapFinished();
+    std::shared_lock<std::shared_timed_mutex> acquireFileIndexMappingLease() {
+        return std::shared_lock<std::shared_timed_mutex>(remapMutex_);
+    }
+    std::optional<uint64_t> waitForStableMapping(const std::function<bool()>& shouldCancel);
     uint64_t mappingGeneration() const {
         return mappingGeneration_.load(std::memory_order_acquire);
     }
@@ -156,7 +179,12 @@ public:
                                        const std::string& keyword,
                                        uint32_t& outOffset,
                                        uint32_t contextChars = 80,
-                                       uint64_t maxReadBytes = 1 * 1024 * 1024);
+                                       uint64_t maxReadBytes = 1 * 1024 * 1024,
+                                       bool requireWholeFileWithinLimit = false,
+                                       const std::function<bool()>& shouldCancel = {});
+
+    using FileReader = size_t (*)(char*, size_t, FILE*);
+    void setFileReaderForTests(FileReader reader) { fileReaderForTests_.store(reader); }
 
 private:
     // Inverted index: trigram → sorted list of fileIndices
@@ -170,16 +198,19 @@ private:
     uint64_t maxFileSize_ = 1 * 1024 * 1024; // 1MB
 
     mutable std::shared_mutex mutex_;
-    std::shared_mutex remapMutex_;
+    std::shared_timed_mutex remapMutex_;
     // Even values are stable; odd values mean a cross-index remap is in progress.
     std::atomic<uint64_t> mappingGeneration_{0};
+    std::atomic<FileReader> fileReaderForTests_{nullptr};
 
     // Lock-free version for internal use (caller must hold mutex_)
     bool hasAllowedExtensionLocked(const std::string& filename) const;
 
     // Internal: read file and check for binary in a single open/read pass.
-    // Returns empty string if binary or unreadable.
-    static std::string readFileIfText(const std::string& path, uint64_t maxSize);
+    // A disengaged optional means a failed/incomplete read. Empty text
+    // means the file was read or inspected and is definitively ineligible.
+    std::optional<std::string> readFileIfText(const std::string& path,
+                                              uint64_t maxSize, timespec& changeTime) const;
 
     // Internal: compute a simple hash of content
     static uint64_t hashContent(const std::string& content);

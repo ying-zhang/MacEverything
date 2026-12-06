@@ -2,7 +2,7 @@
 
 项目从 2026-04-14 开始开发，以下按时间顺序记录所有重要变更。
 
-最新正式版本为 **1.11.15**，保留 **1.5.30** 的历史发布记录。其他条目为开发记录；安装包以 [GitHub Releases](https://github.com/ying-zhang/MacEverything/releases) 为准。
+最新正式版本为 **1.12.06**，保留 **1.5.30** 的历史发布记录。其他条目为开发记录；安装包以 [GitHub Releases](https://github.com/ying-zhang/MacEverything/releases) 为准。
 
 > **注意：** 编号 058、060、097、106、107、113、117 各有两个条目，源于并行分支开发同时产出。文件名保留原样以维护 Git 历史引用。
 
@@ -10,6 +10,13 @@
 
 | # | 类型 | 标题 | 日期 |
 |---|------|------|------|
+| [165](165-release-1.12.06.md) | release | 1.12.06 发布说明 | 2026-12-06 |
+| [164](164-short-content-queries-and-volume-events.md) | feature | 短词内容搜索与独立目录卷事件 | — |
+| [163](163-empty-content-scope-and-export.md) | bugfix | 空内容范围、导出状态与 Unicode 协调 | — |
+| [162](162-independent-content-exclusions.md) | bugfix | 独立内容排除规则与搜索状态 | — |
+| [161](161-content-search-review-fixes.md) | bugfix | 内容搜索审查修复 | — |
+| [160](160-independent-content-roots.md) | feature | 独立内容目录与清除文件类型 | — |
+| [159](159-smb-content-reconciliation.md) | bugfix | SMB 轮询保留未变化的内容索引 | — |
 | [158](158-static-re2-release.md) | bugfix | 静态 RE2 依赖与启动校验 | 2026-10-20 |
 | [157](157-release-1.11.15.md) | release | 1.11.15 发布说明 | 2026-11-15 |
 | [156](156-volume-lifecycle-guards.md) | bugfix | 卷生命周期与监听时序修复 | 2026-10-18 |
@@ -176,15 +183,15 @@
 
 | 类型 | 数量 |
 |------|------|
-| bugfix | 55 |
-| feature | 37 |
+| bugfix | 59 |
+| feature | 39 |
 | performance | 37 |
 | refactor | 17 |
 | test | 7 |
 | docs | 5 |
-| release | 1 |
+| release | 2 |
 | chore | 1 |
-| **合计** | **160 条 (153 个编号, 7 组重复编号各 2 条)** |
+| **合计** | **167 条 (160 个编号, 7 组重复编号各 2 条)** |
 
 > 编号 001–149 是历史序列，其中 7 组重复编号保持原文件名以避免破坏既有链接。从 150 起每个编号必须唯一；新增条目由本地文档检查阻止重复编号。
 
@@ -192,6 +199,7 @@
 
 | 日期范围 | 条目数 |
 |----------|--------|
+| 2026-12-06 | 1 |
 | 2026-04-14 | 31 |
 | 2026-04-15 | 21 |
 | 2026-04-16 | 16 |

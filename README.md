@@ -4,7 +4,7 @@
 
 <h1 align="center">MacEverything</h1>
 
-<p align="center">最新正式版本：1.11.15 · Fork 自 <a href="https://github.com/joshua-wu/MacEverything">joshua-wu/MacEverything</a></p>
+<p align="center">最新正式版本：1.12.06 · Fork 自 <a href="https://github.com/joshua-wu/MacEverything">joshua-wu/MacEverything</a></p>
 
 <p align="center">
   <b>macOS 极速文件搜索工具</b> — 在数百万文件中毫秒级定位任意文件。<br/>
@@ -71,7 +71,7 @@
 | `regex:^test_.*\.py$` | 正则表达式搜索 |
 | `type:folder node_modules` | 仅搜索目录 |
 | `~/Documents/*.pdf` | Tilde 展开 + glob |
-| `infile:TODO ext:cpp` | C++ 文件中搜索 "TODO" |
+| `infile:TODO` | 在已索引的文件正文中搜索 "TODO" |
 
 #### 文件名与路径片段匹配
 
@@ -108,7 +108,13 @@
 
 ### 全文内容搜索
 
-输入 `infile:关键词` 搜索文件内容，结果附带关键词高亮上下文片段。基于 Trigram 索引加速，仅重新索引变更文件。可在「内容设置」中配置索引的文件类型和最大文件大小。
+正式版 1.12.06 支持从搜索框切换到内容搜索，也可输入 `infile:关键词` 或 `content:关键词` 搜索已索引的文件内容。关键词按字面匹配，忽略大小写，结果附带高亮的上下文片段。内容搜索默认同时匹配文件名，并优先显示同时命中的结果。
+
+当前开发版还可点击搜索框左侧图标或按 `⌘⌥F`（可在“快捷键设置”中自定义）切换搜索模式，在内容模式直接输入关键词，并通过筛选控件限定文件类型等条件。设置的「搜索文本内容」页可配置目录、文件类型和最大文件大小，「搜索与结果」页可指定新窗口的默认模式。
+
+内容模式默认同时匹配文件名，可用搜索框右侧的“同时搜文件名”复选框切换，也可在“搜索文本内容”或“搜索与结果”设置页修改，三个位置同步。两种匹配分别使用各自配置的搜索目录，按路径去重，优先显示两者都命中的结果，其次是内容命中，最后是文件名命中；每组内遵循当前排序。文件名与内容搜索的列表均使用交替底色，便于阅读。
+
+开发版的“搜索与结果”设置默认允许桌面端搜索 `1`、`12` 等短词，输入后按回车开始搜索。可按需关闭。HTTP API、CLI 和 MCP 始终接受短词。短词先用索引定位候选，再打开文件验证。常见关键词在 NAS 上仍可能需要较长时间。
 
 ### 文件变化自动同步
 
@@ -198,11 +204,11 @@ ln -sf /Applications/MacEverything.app/Contents/MacOS/mace ~/.local/bin/mace
 
 #### 发布状态与下载
 
-**当前正式版本：**1.11.15，提供 Apple Silicon 与 Intel 安装包。
+**当前正式版本：**1.12.06，提供 Apple Silicon 与 Intel 安装包。
 
-从 [v1.11.15 GitHub Release](https://github.com/ying-zhang/MacEverything/releases/tag/v1.11.15) 下载对应架构的 DMG：
+从 [v1.12.06 GitHub Release](https://github.com/ying-zhang/MacEverything/releases/tag/v1.12.06) 下载对应架构的 DMG：
 
-1. Apple Silicon 选择 [MacEverything-arm64.dmg](https://github.com/ying-zhang/MacEverything/releases/download/v1.11.15/MacEverything-arm64.dmg)，Intel 选择 [MacEverything-x86_64.dmg](https://github.com/ying-zhang/MacEverything/releases/download/v1.11.15/MacEverything-x86_64.dmg)
+1. Apple Silicon 选择 [MacEverything-arm64.dmg](https://github.com/ying-zhang/MacEverything/releases/download/v1.12.06/MacEverything-arm64.dmg)，Intel 选择 [MacEverything-x86_64.dmg](https://github.com/ying-zhang/MacEverything/releases/download/v1.12.06/MacEverything-x86_64.dmg)
 2. 将 `MacEverything.app` 拖入「应用程序」文件夹
 3. 首次启动选择 **快速开始**（仅所选文件夹）或 **全盘搜索**（需要完全磁盘访问权限）
 4. 等待初始扫描完成（约 14 秒）

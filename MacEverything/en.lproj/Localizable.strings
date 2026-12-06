@@ -5,12 +5,12 @@
 "Search filenames (Chinese initials supported; Cmd+N for new search; infile: for content)" = "Search filenames (Chinese initials supported; Cmd+N for new search; infile: for content)";
 "Search filenames (Chinese initials supported; Cmd+N for new search)" = "Search filenames (Chinese initials supported; Cmd+N for new search)";
 "Search filenames (Chinese initials supported; Cmd+N for new tab; infile: for content)" = "Search filenames (Chinese initials supported; Cmd+N for new tab; infile: for content)";
-"Search filenames (Chinese initials supported; Cmd+N for new tab)" = "Search filenames (Chinese initials supported; Cmd+N for new tab)";
+"Search filenames…" = "Search filenames…";
 "Scanning... %d items scanned" = "Scanning... %d items scanned";
 "Syncing..." = "Syncing...";
 "Live" = "Live";
 "%d files indexed" = "%d files indexed";
-"%d files indexed (memory %@)" = "%d files indexed (memory %@)";
+"%d indexed items (memory %@)" = "%d indexed items (memory %@)";
 "Content indexing %d/%d" = "Content indexing %d/%d";
 "%d matches" = "%d matches";
 "More than %d results" = "More than %d results";
@@ -483,3 +483,73 @@
 "A configured folder is unavailable. Connect the volume or remove the folder from indexed locations, then retry." = "A configured folder is unavailable. Connect the volume or remove the folder from indexed locations, then retry.";
 "Resolve the reported issue, then retry the index." = "Resolve the reported issue, then retry the index.";
 "Search service unavailable" = "Search service unavailable";
+
+// Search modes and unified content settings
+"Filename" = "Filename";
+"File Contents" = "File Contents";
+"Last Used Mode" = "Last Used Mode";
+"Search Mode" = "Search Mode";
+"Switch Search Mode" = "Switch Search Mode";
+"Search indexed file contents…" = "Search indexed file contents…";
+"Index Scope…" = "Index Scope…";
+"Open Content Search Settings" = "Open Content Search Settings";
+"Check Index Scope" = "Check Index Scope";
+"No files indexed. Configure folders and file types in Content Search settings." = "No files indexed. Configure folders and file types in Content Search settings.";
+"Enter a keyword to search indexed file contents" = "Enter a keyword to search indexed file contents";
+"New Window Search Mode" = "New Window Search Mode";
+"New tabs inherit the current tab’s search mode." = "New tabs inherit the current tab’s search mode.";
+"Search indexes text in the configured file types and folders. Files outside this scope are not searched." = "Search indexes text in the configured file types and folders. Files outside this scope are not searched.";
+"Apply File Types" = "Apply File Types";
+"Remove extension %@" = "Remove extension %@";
+"Searching file contents. Click to search filenames; right-click for settings." = "Searching file contents. Click to search filenames; right-click for settings.";
+"Searching filenames. Click to search file contents; right-click for settings." = "Searching filenames. Click to search file contents; right-click for settings.";
+
+// Content indexing defaults and file size presets
+"Common plain-text types are selected by default. PDF and Office documents are not plain-text files." = "Common plain-text types are selected by default. PDF and Office documents are not plain-text files.";
+"Add Common Types" = "Add Common Types";
+"Text & Documents" = "Text & Documents";
+"Source Code" = "Source Code";
+"Configuration & Web" = "Configuration & Web";
+"Restore Recommended Types" = "Restore Recommended Types";
+"Index files without an extension" = "Index files without an extension";
+"Without this option, only named files such as Makefile, Dockerfile, README and LICENSE are included without an extension. Binary files are always skipped." = "Without this option, only named files such as Makefile, Dockerfile, README and LICENSE are included without an extension. Binary files are always skipped.";
+"Files larger than this limit are skipped entirely. 1 MB is recommended for everyday text files." = "Files larger than this limit are skipped entirely. 1 MB is recommended for everyday text files.";
+"Show matching content snippets" = "Show matching content snippets";
+"Clear All Types" = "Clear All Types";
+"No file types selected. Content indexing will stop after you apply this change." = "No file types selected. Content indexing will stop after you apply this change.";
+
+
+"Press Return to search file contents" = "Press Return to search file contents";
+"The search index is updating." = "The search index is updating.";
+"Retry Search" = "Retry Search";
+
+"Searching file contents..." = "Searching file contents...";
+
+"Types such as env and gitignore also include .env and .gitignore. Hidden files must be enabled in Index settings." = "Types such as env and gitignore also include .env and .gitignore. Hidden files must be enabled in Index settings.";
+
+"The keyword is too short. Add more characters, for example abc or 中文." = "The keyword is too short. Add more characters, for example abc or 中文.";
+
+"Searching... Previous results are shown until the search finishes." = "Searching... Previous results are shown until the search finishes.";
+
+"Includes items in the filename and content search scopes." = "Includes items in the filename and content search scopes.";
+
+"Allow short content keywords" = "Allow short content keywords";
+"The global shortcut takes priority. Choose a different shortcut to switch search modes." = "The global shortcut takes priority. Choose a different shortcut to switch search modes.";
+
+"Press Return to search short keywords such as 1 or 12. Common keywords may take longer on network folders." = "Press Return to search short keywords such as 1 or 12. Common keywords may take longer on network folders.";
+
+"Short content keywords are disabled. Enable them in Search settings or enter a longer keyword." = "Short content keywords are disabled. Enable them in Search settings or enter a longer keyword.";
+
+"Show or Hide MacEverything" = "Show or Hide MacEverything";
+
+"Switches filename and content search in the active search window." = "Switches filename and content search in the active search window.";
+
+"This shortcut is already in use. Choose another combination." = "This shortcut is already in use. Choose another combination.";
+"macOS could not register this global shortcut. Choose another combination." = "macOS could not register this global shortcut. Choose another combination.";
+
+"Also match filenames in content search" = "Also match filenames in content search";
+"Include filenames" = "Include filenames";
+
+"Combines matches from indexed file contents and filenames. Each uses its configured search folders." = "Combines matches from indexed file contents and filenames. Each uses its configured search folders.";
+
+"Search filenames and indexed contents…" = "Search filenames and indexed contents…";

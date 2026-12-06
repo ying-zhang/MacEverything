@@ -1,114 +1,111 @@
 import SwiftUI
 
+/// File type editor embedded in the unified content search settings page.
 struct ContentSettingsView: View {
-    @ObservedObject private var settings = AppSettings.shared
     @State private var extensions: [String] = []
-    @State private var newExtension: String = ""
-    @State private var maxFileSizeMB: Double = 1.0
-    @State private var indexedCount: UInt32 = 0
-
     @State private var initialExtensions: [String] = []
-    @State private var initialMaxFileSizeMB: Double = 1.0
-
+    @State private var newExtension = ""
+    private let extensionlessToken = "__no_extension__"
+    private let namedFiles: Set<String> = ["makefile", "dockerfile", "readme", "license"]
     private let bridge = MacSearchBridge.shared()
 
     var body: some View {
-        Form {
-            Section(L10n.tr("Content Indexing")) {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(L10n.tr("Indexed Files: %d", Int(indexedCount)))
-                        .font(.headline)
-
-                    Divider()
-
-                    Text(L10n.tr("Max File Size"))
-                        .font(.subheadline)
-                    HStack {
-                        Slider(value: $maxFileSizeMB, in: 0.1...10.0, step: 0.1)
-                        Text(String(format: "%.1f MB", maxFileSizeMB))
-                            .frame(width: 60)
+        VStack(alignment: .leading, spacing: 8) {
+            Text(L10n.tr("File Extensions"))
+                .font(.subheadline)
+            Text(L10n.tr("Common plain-text types are selected by default. PDF and Office documents are not plain-text files."))
+                .font(.caption)
+                .foregroundColor(.secondary)
+            HStack {
+                Menu(L10n.tr("Add Common Types")) {
+                    Button(L10n.tr("Text & Documents")) {
+                        addTypes(["txt", "md", "markdown", "rst", "csv", "tsv", "log", "tex"])
                     }
-
-                    Divider()
-
-                    Text(L10n.tr("File Extensions"))
-                        .font(.subheadline)
-
-                    ScrollView {
-                        FlowLayout(spacing: 4) {
-                            ForEach(extensions, id: \.self) { ext in
-                                HStack(spacing: 2) {
-                                    Text(".\(ext)")
-                                        .font(.caption)
-                                    Button {
-                                        removeExtension(ext)
-                                    } label: {
-                                        Image(systemName: "xmark.circle.fill")
-                                            .font(.caption2)
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Capsule().fill(Color.secondary.opacity(0.2)))
+                    Button(L10n.tr("Source Code")) {
+                        addTypes(["swift", "c", "h", "cpp", "hpp", "m", "mm", "py", "js", "ts", "jsx", "tsx", "rs", "go", "java", "kt", "sh"])
+                    }
+                    Button(L10n.tr("Configuration & Web")) {
+                        addTypes(["json", "jsonl", "yaml", "yml", "toml", "ini", "cfg", "conf", "xml", "html", "css", "sql"])
+                    }
+                }
+                .fixedSize()
+                Button(L10n.tr("Restore Recommended Types")) {
+                    extensions = bridge.contentDefaultExtensions().sorted()
+                }
+                Button(L10n.tr("Clear All Types")) {
+                    extensions = []
+                }
+                .disabled(extensions.isEmpty)
+            }
+            Toggle(L10n.tr("Index files without an extension"), isOn: Binding(
+                get: { extensions.contains(extensionlessToken) },
+                set: { enabled in
+                    extensions.removeAll { $0 == extensionlessToken }
+                    if enabled { extensions.append(extensionlessToken) }
+                }
+            ))
+            Text(L10n.tr("Without this option, only named files such as Makefile, Dockerfile, README and LICENSE are included without an extension. Binary files are always skipped."))
+                .font(.caption)
+                .foregroundColor(.secondary)
+            Text(L10n.tr("Types such as env and gitignore also include .env and .gitignore. Hidden files must be enabled in Index settings."))
+                .font(.caption)
+                .foregroundColor(.secondary)
+            ScrollView {
+                FlowLayout(spacing: 4) {
+                    ForEach(extensions.filter { $0 != extensionlessToken }.sorted(), id: \.self) { ext in
+                        HStack(spacing: 4) {
+                            Text(namedFiles.contains(ext) ? ext : ".\(ext)")
+                            Button {
+                                extensions.removeAll { $0 == ext }
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
                             }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(L10n.tr("Remove extension %@", ext))
                         }
-                    }
-                    .frame(maxHeight: 120)
-
-                    HStack {
-                        TextField(L10n.tr("Add extension..."), text: $newExtension)
-                            .textFieldStyle(.roundedBorder)
-                            .onSubmit { addExtension() }
-                        Button(L10n.tr("Add")) { addExtension() }
-                            .disabled(newExtension.isEmpty)
+                        .font(.caption)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(Color.secondary.opacity(0.12)))
                     }
                 }
             }
-
-            Section {
-                Button(L10n.tr("Apply")) {
-                    applySettings()
+            .frame(height: 110)
+            if extensions.isEmpty {
+                Text(L10n.tr("No file types selected. Content indexing will stop after you apply this change."))
+                    .font(.caption)
+                    .foregroundColor(.orange)
+            }
+            HStack {
+                TextField(L10n.tr("Add extension..."), text: $newExtension)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit { addExtension() }
+                Button(L10n.tr("Add")) { addExtension() }
+                    .disabled(newExtension.trimmingCharacters(in: .whitespaces).isEmpty)
+                Button(L10n.tr("Apply File Types")) {
+                    bridge.setContentExtensions(extensions)
+                    initialExtensions = extensions
+                    NotificationCenter.default.post(name: .rebuildContentIndex, object: nil)
                 }
+                .disabled(Set(extensions) == Set(initialExtensions))
             }
         }
-        .padding()
-        .frame(width: 400, height: 420)
-        .onAppear { loadSettings() }
+        .onAppear {
+            extensions = bridge.contentGetExtensions().sorted()
+            initialExtensions = extensions
+        }
     }
 
-    private func loadSettings() {
-        indexedCount = bridge.contentIndexedFileCount()
-        extensions = bridge.contentGetExtensions()
-        maxFileSizeMB = Double(bridge.contentGetMaxFileSize()) / (1024.0 * 1024.0)
-
-        initialExtensions = extensions
-        initialMaxFileSizeMB = maxFileSizeMB
+    private func addTypes(_ types: [String]) {
+        extensions = Array(Set(extensions).union(types)).sorted()
     }
 
     private func addExtension() {
         let ext = newExtension.trimmingCharacters(in: .whitespaces).lowercased()
             .replacingOccurrences(of: ".", with: "")
         guard !ext.isEmpty, !extensions.contains(ext) else { return }
-        extensions.append(ext)
+        addTypes([ext])
         newExtension = ""
-    }
-
-    private func removeExtension(_ ext: String) {
-        extensions.removeAll { $0 == ext }
-    }
-
-    private func applySettings() {
-        let dirty = extensions != initialExtensions || maxFileSizeMB != initialMaxFileSizeMB
-        guard dirty else { return }
-        settings.contentMaxFileSizeMB = maxFileSizeMB
-        bridge.setContentMaxFileSize(UInt64(maxFileSizeMB * 1024 * 1024))
-        bridge.setContentExtensions(extensions)
-        DispatchQueue.global().async {
-            bridge.rebuildContentIndex()
-        }
-        initialExtensions = extensions
-        initialMaxFileSizeMB = maxFileSizeMB
     }
 }
 

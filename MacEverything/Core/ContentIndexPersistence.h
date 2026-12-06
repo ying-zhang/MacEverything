@@ -22,7 +22,8 @@ public:
 
     /// Append an add entry with a stable path identity.
     bool appendAdd(uint32_t fileIndex, const std::string& fullPath, uint64_t contentHash,
-                   const std::vector<Trigram>& trigrams, time_t lastModTime = 0);
+                   const std::vector<Trigram>& trigrams, time_t lastModTime = 0,
+                   timespec lastChangeTime = {});
     bool appendAdd(uint32_t fileIndex, uint64_t contentHash,
                    const std::vector<Trigram>& trigrams, time_t lastModTime = 0) {
         return appendAdd(fileIndex, {}, contentHash, trigrams, lastModTime);
@@ -41,6 +42,7 @@ public:
         uint64_t contentHash; // only for Add
         std::vector<Trigram> trigrams; // only for Add
         time_t lastModTime = 0; // only for Add
+        timespec lastChangeTime{}; // only for Add
     };
     static std::vector<Entry> readAll(const std::string& walPath,
                                       size_t* validBytes = nullptr);
@@ -63,7 +65,7 @@ public:
 
     /// H-3: WAL file header constants
     static constexpr uint32_t kMagic   = 0x43574C31; // "CWL1"
-    static constexpr uint32_t kVersion = 2;
+    static constexpr uint32_t kVersion = 3;
 
     /// Tracking accessors (aligned with IndexWAL)
     uint64_t entryCount() const { return entryCount_; }
@@ -97,6 +99,7 @@ public:
 
     /// Load base index + replay WAL entries.
     bool load();
+    bool saveConfiguration();
 
     /// Start logging mutations to WAL.
     void attachWAL();
@@ -116,8 +119,10 @@ public:
     void stopAutoCompactionAndWait();
 
     /// WAL accessors for the bridge layer to log mutations.
+    void walAppendCurrentFile(uint32_t fileIndex, const std::string& fullPath);
     void walAppendAdd(uint32_t fileIndex, const std::string& fullPath, uint64_t contentHash,
-                      const std::vector<Trigram>& trigrams, time_t lastModTime = 0);
+                      const std::vector<Trigram>& trigrams, time_t lastModTime = 0,
+                      timespec lastChangeTime = {});
     void walAppendAdd(uint32_t fileIndex, uint64_t contentHash,
                       const std::vector<Trigram>& trigrams, time_t lastModTime = 0) {
         walAppendAdd(fileIndex, {}, contentHash, trigrams, lastModTime);

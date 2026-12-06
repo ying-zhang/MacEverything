@@ -1,4 +1,5 @@
 import SwiftUI
+import Carbon.HIToolbox
 
 @main
 struct MacEverythingApp: App {
@@ -6,10 +7,22 @@ struct MacEverythingApp: App {
     @StateObject private var appSettings = AppSettings.shared
     @StateObject private var searchOptions = SearchOptions.shared
     @StateObject private var mcpIntegration = MCPIntegrationModel.shared
+    @AppStorage("hotkeyKeyCode") private var globalShortcutKeyCode = kVK_Space
+    @AppStorage("hotkeyModifiers") private var globalShortcutModifiers = optionKey
     @FocusedValue(\.exportSearchResults) private var exportSearchResults
     @FocusedValue(\.canExportSearchResults) private var canExportSearchResults
     @FocusedValue(\.toggleInformationPanel) private var toggleInformationPanel
     @FocusedValue(\.informationPanelVisible) private var informationPanelVisible
+
+    @FocusedBinding(\.searchMode) private var activeSearchMode: SearchMode?
+
+    private var searchModeShortcut: KeyboardShortcut? {
+        if appSettings.searchModeShortcutKeyCode == UInt32(clamping: globalShortcutKeyCode),
+           appSettings.searchModeShortcutModifiers == UInt32(clamping: globalShortcutModifiers) {
+            return nil
+        }
+        return appSettings.searchModeKeyboardShortcut
+    }
 
     var body: some Scene {
         WindowGroup("MacEverything", id: "search") {
@@ -44,14 +57,35 @@ struct MacEverythingApp: App {
 
                 Divider()
 
+                Picker(L10n.tr("Search Mode"), selection: Binding(
+                    get: { activeSearchMode ?? .filename },
+                    set: { activeSearchMode = $0 }
+                )) {
+                    ForEach(SearchMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .disabled(activeSearchMode == nil)
+                Button(L10n.tr("Switch Search Mode")) {
+                    activeSearchMode = activeSearchMode == .content ? .filename : .content
+                }
+                .keyboardShortcut(searchModeShortcut)
+                .disabled(activeSearchMode == nil)
+
+                Divider()
+
                 Toggle(L10n.tr("Use Regular Expression (Advanced)"), isOn: $searchOptions.isRegex)
                     .keyboardShortcut("r", modifiers: [.command])
+                    .disabled(activeSearchMode == nil || activeSearchMode == .content)
                 Toggle(L10n.tr("Case Sensitive"), isOn: $searchOptions.isCaseSensitive)
                     .keyboardShortcut("c", modifiers: [.command, .shift])
+                    .disabled(activeSearchMode == nil || activeSearchMode == .content)
                 Toggle(L10n.tr("Whole Word"), isOn: $searchOptions.isWholeWord)
                     .keyboardShortcut("w", modifiers: [.command, .shift])
+                    .disabled(activeSearchMode == nil || activeSearchMode == .content)
                 Toggle(L10n.tr("Match Filename"), isOn: $searchOptions.isMatchFilename)
                     .keyboardShortcut("f", modifiers: [.command, .shift])
+                    .disabled(activeSearchMode == nil || activeSearchMode == .content)
 
                 Divider()
 
@@ -136,7 +170,16 @@ struct InformationPanelVisibleKey: FocusedValueKey {
     typealias Value = Bool
 }
 
+private struct SearchModeKey: FocusedValueKey {
+    typealias Value = Binding<SearchMode>
+}
+
 extension FocusedValues {
+    var searchMode: Binding<SearchMode>? {
+        get { self[SearchModeKey.self] }
+        set { self[SearchModeKey.self] = newValue }
+    }
+
     var exportSearchResults: (() -> Void)? {
         get { self[ExportSearchResultsKey.self] }
         set { self[ExportSearchResultsKey.self] = newValue }
@@ -159,6 +202,7 @@ extension FocusedValues {
 }
 
 extension Notification.Name {
+    static let showContentSearchSettings = Notification.Name("showContentSearchSettings")
     static let rebuildIndex = Notification.Name("rebuildIndex")
     static let rebuildContentIndex = Notification.Name("rebuildContentIndex")
     static let clearContentIndex = Notification.Name("clearContentIndex")
@@ -171,13 +215,18 @@ class GeneralSettingsWindowController: NSObject, NSWindowDelegate {
     static let shared = GeneralSettingsWindowController()
     private var window: NSWindow?
 
-    func showWindow() {
+    func showContentSettings() {
+        showWindow(showContent: true)
+        NotificationCenter.default.post(name: .showContentSearchSettings, object: nil)
+    }
+
+    func showWindow(showContent: Bool = false) {
         if let existing = window, existing.isVisible {
             existing.makeKeyAndOrderFront(nil)
             return
         }
 
-        let settingsView = GeneralSettingsView()
+        let settingsView = GeneralSettingsView(showContent: showContent)
         let hostingController = NSHostingController(rootView: settingsView)
         let win = NSWindow(contentViewController: hostingController)
         win.title = L10n.tr("Settings")
@@ -230,35 +279,14 @@ class ShortcutSettingsWindowController: NSObject, NSWindowDelegate {
 }
 
 @MainActor
-class ContentSettingsWindowController: NSObject, NSWindowDelegate {
+class ContentSettingsWindowController: NSObject {
     static let shared = ContentSettingsWindowController()
-    private var window: NSWindow?
 
     func showWindow() {
-        if let existing = window, existing.isVisible {
-            existing.makeKeyAndOrderFront(nil)
-            return
-        }
-
-        let settingsView = ContentSettingsView()
-        let hostingController = NSHostingController(rootView: settingsView)
-        let win = NSWindow(contentViewController: hostingController)
-        win.title = L10n.tr("Content Settings")
-        win.styleMask = [.titled, .closable, .resizable]
-        win.minSize = NSSize(width: 420, height: 440)
-        win.delegate = self
-        win.center()
-        win.makeKeyAndOrderFront(nil)
-        window = win
+        GeneralSettingsWindowController.shared.showContentSettings()
     }
 
-    func windowWillClose(_ notification: Notification) {
-        window = nil
-    }
-
-    func refreshLocalization() {
-        window?.title = L10n.tr("Content Settings")
-    }
+    func refreshLocalization() {}
 }
 
 @MainActor

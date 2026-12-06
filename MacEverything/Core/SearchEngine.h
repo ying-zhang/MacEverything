@@ -139,6 +139,13 @@ public:
 
     const SearchEngineOptions& options() const { return options_; }
 
+    /// Metadata shared with content search may lie outside the filename scope.
+    /// Empty roots keep standalone SearchEngine users unrestricted.
+    void setFilenameScope(std::vector<std::string> roots, std::vector<std::string> excludedPaths,
+                          bool includeSystem = true,
+                          std::vector<std::string> systemAllowedPaths = {});
+
+
     struct MemoryBreakdown {
         size_t origNamePoolBytes = 0;
         size_t namePoolBytes = 0;
@@ -242,7 +249,23 @@ public:
                                          bool useTrigram, QueryTimingInfo& timing,
                                          uint64_t myGen = 0,
                                          const std::atomic<uint64_t>* genPtr = nullptr,
-                                         QueryCandidateScope* scope = nullptr) const;
+                                         QueryCandidateScope* scope = nullptr,
+                                         const std::function<bool(uint32_t)>& acceptRecord = {}) const;
+
+    /// Reuse the metadata filter evaluator for content-search candidates.
+    /// The AST must contain only metadata FILTER nodes and boolean operators.
+    static bool matchesMetadataFilter(const QueryNode& filter, const FileRecord& record);
+
+    /// Literal filename matching for the combined desktop content search.
+    std::vector<uint32_t> queryLiteralFilename(const std::string& keyword,
+        const std::string& fileFilter, const std::string& pathFilter,
+        uint32_t maxResults, uint64_t generation = 0,
+        const std::atomic<uint64_t>* cancellation = nullptr) const;
+
+    using FilenameMatcher = std::function<bool(std::string_view)>;
+    static FilenameMatcher makeLiteralFilenameMatcher(const std::string& keyword);
+    bool matchesFilename(uint32_t index, uint64_t expectedGeneration,
+                         const FilenameMatcher& matcher) const;
 
     /// Cancel in-flight queries for the given session. Lock-free on the generation atomic.
     void cancelSession(uint64_t sessionId) const;
@@ -266,6 +289,7 @@ public:
         Type type;
         std::string path;
         FileRecord record;  // only used for UPDATE
+        bool retainRegularFileId = false;
     };
 
     /// Append a new record. Returns the new index. Thread-safe.
@@ -293,6 +317,15 @@ public:
     /// Returns the number of old records removed. Thread-safe.
     uint32_t batchRescanPrefix(const std::string& pathPrefix,
                                std::vector<FileRecord>&& freshRecords);
+
+    /// Reconcile a complete subtree snapshot without replacing unchanged records.
+    /// Returned indices were deleted or superseded; their derived content must
+    /// be invalidated. Unchanged records retain their IDs and produce no WAL.
+    std::vector<uint32_t> reconcileSubtree(const std::string& pathPrefix,
+                                           std::vector<FileRecord>&& freshRecords,
+                                           const std::vector<std::string>& unavailableRoots = {},
+                                           std::vector<uint32_t>* changedRegularFiles = nullptr,
+                                           const std::function<void()>& beforeInvalidation = {});
 
     /// Replay WAL entries in-place using pathIndex_ for O(1) lookups.
     /// Skips WAL writes (entries came FROM the WAL). Thread-safe.
@@ -527,6 +560,11 @@ private:
     void tombstoneAt(uint32_t idx);
 
     /// Append a record to SoA columns. Must be called under unique_lock.
+    bool filenameVisibleUnlocked(uint32_t index) const;
+    std::vector<std::string> filenameRoots_;
+    std::vector<std::string> filenameExcludedPaths_;
+    bool filenameIncludesSystem_ = true;
+    std::vector<std::string> filenameSystemAllowedPaths_;
     void pushRecord(FileRecord&& rec);
     uint32_t findIndexForLowerPathUnlocked(const std::string& lowerFullPath) const;
     void setPathIndexUnlocked(const std::string& lowerFullPath, uint32_t idx);
@@ -538,6 +576,12 @@ private:
     /// Unlocked variants — caller must hold unique_lock on mutex_.
     bool removeByPathUnlocked(const std::string& fullPath);
     void updateByPathUnlocked(const std::string& fullPath, FileRecord&& updated);
+    bool updateRegularFileMetadataUnlocked(uint32_t index, const std::string& path,
+                                           const FileRecord& updated);
+    std::vector<uint32_t> queryAdvancedNode(std::unique_ptr<QueryNode> ast, uint32_t maxResults,
+        bool useTrigram, QueryTimingInfo& timing, uint64_t myGen, const std::atomic<uint64_t>* genPtr,
+        QueryCandidateScope* scope, const std::function<bool(uint32_t)>& acceptRecord,
+        const std::string& input) const;
     std::vector<uint32_t> prefixRecordCandidatesUnlocked(const std::string& lowerPrefix) const;
 
     /// Build trigram index from namePool_ (called inside loadRecords/compactRecords under lock)

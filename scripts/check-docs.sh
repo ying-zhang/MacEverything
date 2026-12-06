@@ -29,6 +29,15 @@ if [[ -n "$duplicates" ]]; then
     exit 1
 fi
 
+for file in "$repo_root"/docs/changelog/[0-9][0-9][0-9]-*.md; do
+    base="$(basename "$file")"
+    number="${base%%-*}"
+    if ((10#$number >= 150)) && ! rg -F -q "($base)" "$repo_root/docs/changelog/README.md"; then
+        echo "Changelog missing from index: $base" >&2
+        exit 1
+    fi
+done
+
 python3 "$repo_root/scripts/check-release-versions.py"
 
 echo "Documentation checks passed"

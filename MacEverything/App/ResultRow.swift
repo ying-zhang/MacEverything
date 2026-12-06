@@ -96,6 +96,9 @@ struct ResultRow: View {
     var onRenameComplete: (() -> Void)?
     var onRenameSuccess: ((_ oldID: String, _ newName: String) -> Void)?
     var onDeleteItems: ((_ ids: [String]) -> Void)?
+    var contentSnippet: String? = nil
+    var contentHints: [HighlightHint] = []
+    var isAlternate: Bool = false
     @ObservedObject private var settings = AppSettings.shared
     @ObservedObject private var iconCache = FileIconCache.shared
     @ObservedObject private var thumbnailService = ThumbnailService.shared
@@ -121,9 +124,15 @@ struct ResultRow: View {
                 availableWidth: proxy.size.width
             ))
         }
-        .frame(height: rowHeight)
+        .frame(height: rowHeight + snippetHeight)
         .clipped()
         .accessibilityIdentifier("resultRow")
+    }
+
+    @ScaledMetric(relativeTo: .caption) private var scaledSnippetHeight: CGFloat = 36
+
+    private var snippetHeight: CGFloat {
+        contentSnippet != nil && settings.showContentSnippets ? scaledSnippetHeight : 0
     }
 
     private func rowContent(rowHeight: CGFloat, widths: ResolvedResultColumnWidths) -> some View {
@@ -133,7 +142,8 @@ struct ResultRow: View {
             nameFont: theme.bodyFont, nameColor: theme.resolvedTextColor,
             pathFont: theme.bodyFont, pathColor: .secondary)
 
-        return HStack(spacing: 10) {
+        return VStack(alignment: .leading, spacing: 0) {
+        HStack(spacing: 10) {
             HStack(spacing: 8) {
                 fileVisual(for: item, pixelSize: iconSize)
                     .resizable()
@@ -185,6 +195,14 @@ struct ResultRow: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.vertical, max(2, (rowHeight - iconSize) / 2))
         .padding(.horizontal, 6)
+        if let contentSnippet, settings.showContentSnippets {
+            highlightMatches(in: contentSnippet, hints: contentHints, font: .caption, color: .secondary)
+                .lineLimit(2)
+                .frame(maxWidth: .infinity, minHeight: snippetHeight, maxHeight: snippetHeight, alignment: .topLeading)
+                .padding(.leading, iconSize + 14)
+                .padding(.trailing, 6)
+        }
+        }
         .background(
             RoundedRectangle(cornerRadius: 6)
                 .fill(rowBackground)
@@ -237,7 +255,10 @@ struct ResultRow: View {
         if isSelected {
             return Color.accentColor.opacity(0.24)
         }
-        return isHovered ? Color.accentColor.opacity(0.12) : Color.clear
+        if isHovered {
+            return Color.accentColor.opacity(0.12)
+        }
+        return isAlternate ? theme.resolvedTextColor.opacity(0.055) : Color.clear
     }
 
     private var contextActionItems: [FileItem] {

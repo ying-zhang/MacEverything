@@ -10,7 +10,7 @@
 
 namespace me {
 
-static bool isAllAscii(const std::string& s) {
+static bool isAsciiText(std::string_view s) {
     for (unsigned char c : s) {
         if (c >= 128) return false;
     }
@@ -20,7 +20,7 @@ static bool isAllAscii(const std::string& s) {
 std::string toLower(const std::string& s) {
     // ASCII fast-path — skip CoreFoundation for pure-ASCII strings
     // (>95% of filenames on typical systems). Uses NEON SIMD on ARM64.
-    if (isAllAscii(s)) {
+    if (isAsciiText(s)) {
         std::string result = s;
         simdToLowerAscii(result.data(), result.size());
         return result;
@@ -52,7 +52,7 @@ std::string toLower(const std::string& s) {
 }
 
 static std::string normalizeCF(const std::string& s, CFStringNormalizationForm form) {
-    if (s.empty() || isAllAscii(s)) return s;
+    if (s.empty() || isAsciiText(s)) return s;
 
     CFStringRef cfStr = CFStringCreateWithBytes(kCFAllocatorDefault,
         reinterpret_cast<const UInt8*>(s.data()), static_cast<CFIndex>(s.size()),
@@ -74,6 +74,86 @@ static std::string normalizeCF(const std::string& s, CFStringNormalizationForm f
     }
     CFRelease(mutable_);
     result.resize(std::strlen(result.c_str()));
+    return result;
+}
+
+// Use full Unicode case folding for candidate generation. Lowercasing alone
+// misses expansions such as ß → ss and context-dependent Greek sigma.
+std::string literalSearchKey(std::string_view text) {
+    if (isAsciiText(text)) {
+        std::string result(text);
+        simdToLowerAscii(result.data(), result.size());
+        return result;
+    }
+    CFStringRef source = CFStringCreateWithBytes(kCFAllocatorDefault,
+        reinterpret_cast<const UInt8*>(text.data()), static_cast<CFIndex>(text.size()),
+        kCFStringEncodingUTF8, false);
+    if (!source) {
+        std::string result(text);
+        simdToLowerAscii(result.data(), result.size());
+        return result;
+    }
+    CFMutableStringRef folded = CFStringCreateMutableCopy(kCFAllocatorDefault, 0, source);
+    CFRelease(source);
+    if (!folded) return std::string(text);
+    CFStringNormalize(folded, kCFStringNormalizationFormD);
+    CFStringFold(folded, kCFCompareCaseInsensitive, nullptr);
+    CFStringNormalize(folded, kCFStringNormalizationFormC);
+
+    const CFRange range = CFRangeMake(0, CFStringGetLength(folded));
+    CFIndex size = 0;
+    CFStringGetBytes(folded, range, kCFStringEncodingUTF8, 0, false, nullptr, 0, &size);
+    std::string result(static_cast<size_t>(size), '\0');
+    CFStringGetBytes(folded, range, kCFStringEncodingUTF8, 0, false,
+        reinterpret_cast<UInt8*>(result.data()), size, nullptr);
+    CFRelease(folded);
+    return result;
+}
+
+std::optional<LiteralMatch> findCaseInsensitiveLiteral(std::string_view text,
+    std::string_view keyword, std::string_view keywordKey) {
+    if (keywordKey.empty()) return std::nullopt;
+    auto findFoldedBytes = [&]() -> std::optional<LiteralMatch> {
+        std::string folded(text);
+        simdToLowerAscii(folded.data(), folded.size());
+        const auto offset = simdFind(folded.data(), folded.size(), keywordKey.data(), keywordKey.size());
+        if (offset >= folded.size()) return std::nullopt;
+        return LiteralMatch{offset, keywordKey.size()};
+    };
+    if (isAsciiText(text)) return findFoldedBytes();
+
+    auto makeString = [](std::string_view utf8) {
+        return CFStringCreateWithBytes(kCFAllocatorDefault,
+            reinterpret_cast<const UInt8*>(utf8.data()), static_cast<CFIndex>(utf8.size()),
+            kCFStringEncodingUTF8, false);
+    };
+    const auto haystack = makeString(text);
+    const auto needle = makeString(keyword);
+    if (!haystack || !needle) {
+        if (haystack) CFRelease(haystack);
+        if (needle) CFRelease(needle);
+        if (isAsciiText(keyword)) return findFoldedBytes();
+        return std::nullopt;
+    }
+
+    const CFIndex end = CFStringGetLength(haystack);
+    CFIndex start = 0;
+    std::optional<LiteralMatch> result;
+    CFRange found{};
+    while (start < end && CFStringFindWithOptions(haystack, needle, CFRangeMake(start, end - start),
+           kCFCompareCaseInsensitive | kCFCompareNonliteral, &found)) {
+        CFIndex offset = 0, length = 0;
+        CFStringGetBytes(haystack, CFRangeMake(0, found.location),
+            kCFStringEncodingUTF8, 0, false, nullptr, 0, &offset);
+        CFStringGetBytes(haystack, found, kCFStringEncodingUTF8, 0, false, nullptr, 0, &length);
+        if (literalSearchKey(text.substr(offset, length)) == keywordKey) {
+            result = LiteralMatch{static_cast<size_t>(offset), static_cast<size_t>(length)};
+            break;
+        }
+        start = found.location + std::max<CFIndex>(1, found.length);
+    }
+    CFRelease(needle);
+    CFRelease(haystack);
     return result;
 }
 
@@ -233,7 +313,7 @@ std::string normalizeNFD(const std::string& s) {
 }
 
 std::string mandarinInitialsKey(const std::string& s) {
-    if (s.empty() || isAllAscii(s)) return {};
+    if (s.empty() || isAsciiText(s)) return {};
 
     // NFKC folds full-width forms and the subset of CJK compatibility
     // ideographs that have a compatibility decomposition, so CoreFoundation can

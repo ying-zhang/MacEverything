@@ -5,45 +5,35 @@ import Carbon.HIToolbox
 class HotkeyManager {
     private var hotKeyRef: EventHotKeyRef?
     private var eventHandlerRef: EventHandlerRef?
-    private var observer: NSObjectProtocol?
+    private var registeredKey: (code: UInt32, modifiers: UInt32)?
+    private var registeredID: UInt32 = 0
 
     func register() {
-        guard observer == nil else { return }
-        registerCurrentHotkey()
-
-        observer = NotificationCenter.default.addObserver(
-            forName: .hotkeyChanged, object: nil, queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in
-                self?.unregisterHotkey()
-                self?.registerCurrentHotkey()
-            }
-        }
+        let defaults = UserDefaults.standard
+        let hasSavedShortcut = defaults.object(forKey: "hotkeyKeyCode") != nil
+        let keyCode = hasSavedShortcut ? UInt32(clamping: defaults.integer(forKey: "hotkeyKeyCode")) : UInt32(kVK_Space)
+        let modifiers = hasSavedShortcut ? UInt32(clamping: defaults.integer(forKey: "hotkeyModifiers")) : UInt32(optionKey)
+        _ = replaceShortcut(keyCode: keyCode, modifiers: modifiers)
     }
 
-    private func registerCurrentHotkey() {
-        let defaults = UserDefaults.standard
-        let keyCode: UInt32
-        let modifiers: UInt32
-
-        if defaults.object(forKey: "hotkeyKeyCode") != nil {
-            keyCode = UInt32(defaults.integer(forKey: "hotkeyKeyCode"))
-            modifiers = UInt32(defaults.integer(forKey: "hotkeyModifiers"))
-        } else {
-            keyCode = UInt32(kVK_Space)
-            modifiers = UInt32(optionKey)
+    func replaceShortcut(keyCode: UInt32, modifiers: UInt32) -> Bool {
+        if let registeredKey, registeredKey.code == keyCode, registeredKey.modifiers == modifiers {
+            return true
         }
-
-        let hotKeyID = EventHotKeyID(signature: OSType(0x4D455648), id: 1)
-
+        let newID: UInt32 = registeredID == 1 ? 2 : 1
+        let hotKeyID = EventHotKeyID(signature: OSType(0x4D455648), id: newID)
         var ref: EventHotKeyRef?
         let status = RegisterEventHotKey(keyCode, modifiers, hotKeyID,
-                                          GetApplicationEventTarget(), 0, &ref)
-        if status == noErr {
-            hotKeyRef = ref
-        } else {
+            GetApplicationEventTarget(), OptionBits(kEventHotKeyExclusive), &ref)
+        guard status == noErr, let ref else {
             AppLogger.error("Hotkey", "Failed to register hotkey: status \(status)")
+            return false
         }
+
+        if let previous = hotKeyRef { UnregisterEventHotKey(previous) }
+        hotKeyRef = ref
+        registeredID = newID
+        registeredKey = (keyCode, modifiers)
 
         // Only install event handler once
         if eventHandlerRef == nil {
@@ -64,19 +54,10 @@ class HotkeyManager {
                 return noErr
             }, 1, &eventSpec, nil, &eventHandlerRef)
         }
-    }
-
-    private func unregisterHotkey() {
-        if let ref = hotKeyRef {
-            UnregisterEventHotKey(ref)
-            hotKeyRef = nil
-        }
+        return true
     }
 
     deinit {
-        if let obs = observer {
-            NotificationCenter.default.removeObserver(obs)
-        }
         if let ref = hotKeyRef {
             UnregisterEventHotKey(ref)
         }

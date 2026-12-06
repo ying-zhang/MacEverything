@@ -1,6 +1,7 @@
 import Foundation
 import Combine
 import SwiftUI
+import Carbon.HIToolbox
 
 enum AppearanceMode: String, CaseIterable, Codable, Identifiable {
     case system
@@ -28,6 +29,20 @@ enum StartupDisplayMode: String, CaseIterable, Codable, Identifiable {
         switch self {
         case .empty: return L10n.tr("Empty List")
         case .recent: return L10n.tr("Recent Changes")
+        }
+    }
+}
+
+extension SearchMode {
+    var title: String { L10n.tr(self == .filename ? "Filename" : "File Contents") }
+}
+
+extension DefaultSearchMode {
+    var title: String {
+        switch self {
+        case .filename: return SearchMode.filename.title
+        case .content: return SearchMode.content.title
+        case .lastUsed: return L10n.tr("Last Used Mode")
         }
     }
 }
@@ -146,6 +161,8 @@ struct AppSettingsSnapshot {
     var sortField: SortField
     var sortAscending: Bool
     var contentIndexingEnabled: Bool
+    var contentSearchIncludesFilenames: Bool
+    var allowShortContentQueries: Bool
     var contentSearchUsesIndexRoots: Bool
     var contentSearchUsesIndexExclusions: Bool
     var contentSearchRoots: [String]
@@ -174,6 +191,10 @@ struct AppSettingsSnapshot {
 @MainActor
 final class AppSettings: ObservableObject {
     static let shared = AppSettings()
+    static let contentFileSizeLimits = ContentFileSizePolicy.limitsMB
+    static func normalizedContentFileSize(_ size: Double) -> Double {
+        ContentFileSizePolicy.normalized(size)
+    }
     static let gridIconSizes: [CGFloat] = [64, 96, 128, 160, 200]
 
     static func normalizedGridIconSize(_ size: CGFloat) -> CGFloat {
@@ -202,6 +223,11 @@ final class AppSettings: ObservableObject {
         static let refreshMode = "settings.refreshMode"
         static let startupDisplayMode = "settings.startupDisplayMode"
         static let autoResetQuickFilterOnEmptyResults = "settings.autoResetQuickFilterOnEmptyResults"
+        static let defaultSearchMode = "settings.defaultSearchMode"
+        static let searchModeShortcutKeyCode = "settings.searchModeShortcutKeyCode"
+        static let searchModeShortcutModifiers = "settings.searchModeShortcutModifiers"
+        static let searchModeShortcutCharacter = "settings.searchModeShortcutCharacter"
+        static let lastSearchMode = "settings.lastSearchMode"
         static let searchAsYouType = "settings.searchAsYouType"
         static let defaultRegex = "settings.defaultRegex"
         static let defaultCaseSensitive = "settings.defaultCaseSensitive"
@@ -211,6 +237,8 @@ final class AppSettings: ObservableObject {
         static let contentSearchMaxResults = "settings.contentSearchMaxResults"
         static let sortField = "settings.sortField"
         static let sortAscending = "settings.sortAscending"
+        static let contentSearchIncludesFilenames = "settings.contentSearchIncludesFilenames"
+        static let allowShortContentQueries = "settings.allowShortContentQueries"
         static let contentIndexingEnabled = "settings.contentIndexingEnabled"
         static let contentSearchUsesIndexRoots = "settings.contentSearchUsesIndexRoots"
         static let contentSearchUsesIndexExclusions = "settings.contentSearchUsesIndexExclusions"
@@ -263,6 +291,20 @@ final class AppSettings: ObservableObject {
     @Published var refreshMode: RefreshMode { didSet { save(refreshMode.rawValue, Key.refreshMode) } }
     @Published var startupDisplayMode: StartupDisplayMode { didSet { save(startupDisplayMode.rawValue, Key.startupDisplayMode) } }
     @Published var autoResetQuickFilterOnEmptyResults: Bool { didSet { save(autoResetQuickFilterOnEmptyResults, Key.autoResetQuickFilterOnEmptyResults) } }
+    @Published var defaultSearchMode: DefaultSearchMode { didSet { save(defaultSearchMode.rawValue, Key.defaultSearchMode) } }
+    @Published var lastSearchMode: SearchMode { didSet { save(lastSearchMode.rawValue, Key.lastSearchMode) } }
+    @Published var searchModeShortcutKeyCode: UInt32 { didSet { save(Int(searchModeShortcutKeyCode), Key.searchModeShortcutKeyCode) } }
+    @Published var searchModeShortcutModifiers: UInt32 { didSet { save(Int(searchModeShortcutModifiers), Key.searchModeShortcutModifiers) } }
+    @Published var searchModeShortcutCharacter: String { didSet { save(searchModeShortcutCharacter, Key.searchModeShortcutCharacter) } }
+    var searchModeKeyboardShortcut: KeyboardShortcut {
+        var modifiers: SwiftUI.EventModifiers = []
+        if searchModeShortcutModifiers & UInt32(cmdKey) != 0 { modifiers.insert(.command) }
+        if searchModeShortcutModifiers & UInt32(optionKey) != 0 { modifiers.insert(.option) }
+        if searchModeShortcutModifiers & UInt32(controlKey) != 0 { modifiers.insert(.control) }
+        if searchModeShortcutModifiers & UInt32(shiftKey) != 0 { modifiers.insert(.shift) }
+        return KeyboardShortcut(KeyEquivalent(searchModeShortcutCharacter.first ?? "f"), modifiers: modifiers)
+    }
+    var initialSearchMode: SearchMode { defaultSearchMode.resolved(lastUsed: lastSearchMode) }
     @Published var searchAsYouType: Bool { didSet { save(searchAsYouType, Key.searchAsYouType) } }
     @Published var defaultRegex: Bool { didSet { save(defaultRegex, Key.defaultRegex) } }
     @Published var defaultCaseSensitive: Bool { didSet { save(defaultCaseSensitive, Key.defaultCaseSensitive) } }
@@ -284,6 +326,8 @@ final class AppSettings: ObservableObject {
     }
     @Published var sortField: SortField { didSet { save(sortField.rawValue, Key.sortField) } }
     @Published var sortAscending: Bool { didSet { save(sortAscending, Key.sortAscending) } }
+    @Published var contentSearchIncludesFilenames: Bool { didSet { save(contentSearchIncludesFilenames, Key.contentSearchIncludesFilenames) } }
+    @Published var allowShortContentQueries: Bool { didSet { save(allowShortContentQueries, Key.allowShortContentQueries) } }
     @Published var contentIndexingEnabled: Bool { didSet { save(contentIndexingEnabled, Key.contentIndexingEnabled) } }
     @Published var contentSearchUsesIndexRoots: Bool { didSet { save(contentSearchUsesIndexRoots, Key.contentSearchUsesIndexRoots) } }
     @Published var contentSearchUsesIndexExclusions: Bool { didSet { save(contentSearchUsesIndexExclusions, Key.contentSearchUsesIndexExclusions) } }
@@ -293,7 +337,7 @@ final class AppSettings: ObservableObject {
     @Published var contentExcludedPaths: [String] { didSet { saveArray(contentExcludedPaths, Key.contentExcludedPaths) } }
     @Published var contentMaxFileSizeMB: Double {
         didSet {
-            let value = min(max(contentMaxFileSizeMB, 0.1), 100.0)
+            let value = Self.normalizedContentFileSize(contentMaxFileSizeMB)
             if value != contentMaxFileSizeMB { contentMaxFileSizeMB = value; return }
             save(value, Key.contentMaxFileSizeMB)
         }
@@ -362,9 +406,29 @@ final class AppSettings: ObservableObject {
         }
     }
 
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
 
     private init() {
+        #if DEBUG
+        if let fixture = ProcessInfo.processInfo.environment["MACEVERYTHING_UI_TEST_DIRECTORY"] {
+            let suiteName = URL(fileURLWithPath: fixture).lastPathComponent
+            let fixtureDefaults = UserDefaults(suiteName: suiteName)!
+            fixtureDefaults.register(defaults: [
+                Key.settingsSchemaVersion: 6,
+                Key.indexRoots: [fixture + "/files"],
+                Key.excludedPaths: [String](),
+                Key.searchAsYouType: ProcessInfo.processInfo.environment["MACEVERYTHING_UI_TEST_MANUAL_SEARCH"] != "1",
+                Key.searchHistoryEnabled: false,
+                Key.httpServerEnabled: false,
+                Key.language: AppLanguage.english.rawValue
+            ])
+            defaults = fixtureDefaults
+        } else {
+            defaults = .standard
+        }
+        #else
+        defaults = .standard
+        #endif
         let roots = Self.defaultIndexRoots()
         let fallbackRoots = roots.isEmpty ? [FileManager.default.homeDirectoryForCurrentUser.path] : roots
         let excluded = Self.defaultExcludedPaths()
@@ -379,6 +443,11 @@ final class AppSettings: ObservableObject {
         refreshMode = RefreshMode(rawValue: defaults.string(forKey: Key.refreshMode) ?? "") ?? .realtime
         startupDisplayMode = StartupDisplayMode(rawValue: defaults.string(forKey: Key.startupDisplayMode) ?? "") ?? .recent
         autoResetQuickFilterOnEmptyResults = defaults.object(forKey: Key.autoResetQuickFilterOnEmptyResults) as? Bool ?? true
+        defaultSearchMode = DefaultSearchMode(rawValue: defaults.string(forKey: Key.defaultSearchMode) ?? "") ?? .filename
+        searchModeShortcutKeyCode = UInt32(clamping: defaults.object(forKey: Key.searchModeShortcutKeyCode) as? Int ?? kVK_ANSI_F)
+        searchModeShortcutModifiers = UInt32(clamping: defaults.object(forKey: Key.searchModeShortcutModifiers) as? Int ?? (cmdKey | optionKey))
+        searchModeShortcutCharacter = defaults.string(forKey: Key.searchModeShortcutCharacter) ?? "f"
+        lastSearchMode = SearchMode(rawValue: defaults.string(forKey: Key.lastSearchMode) ?? "") ?? .filename
         searchAsYouType = defaults.object(forKey: Key.searchAsYouType) as? Bool ?? true
         defaultRegex = defaults.object(forKey: Key.defaultRegex) as? Bool ?? false
         defaultCaseSensitive = defaults.object(forKey: Key.defaultCaseSensitive) as? Bool ?? false
@@ -388,6 +457,8 @@ final class AppSettings: ObservableObject {
         contentSearchMaxResults = clamped(defaults.object(forKey: Key.contentSearchMaxResults) as? Int ?? 200, 50, 200)
         sortField = SortField(rawValue: defaults.string(forKey: Key.sortField) ?? "") ?? .relevance
         sortAscending = defaults.object(forKey: Key.sortAscending) as? Bool ?? false
+        contentSearchIncludesFilenames = defaults.object(forKey: Key.contentSearchIncludesFilenames) as? Bool ?? true
+        allowShortContentQueries = defaults.object(forKey: Key.allowShortContentQueries) as? Bool ?? true
         contentIndexingEnabled = defaults.object(forKey: Key.contentIndexingEnabled) as? Bool ?? true
         contentSearchUsesIndexRoots = defaults.object(forKey: Key.contentSearchUsesIndexRoots) as? Bool ?? true
         contentSearchUsesIndexExclusions = defaults.object(forKey: Key.contentSearchUsesIndexExclusions) as? Bool ?? true
@@ -395,7 +466,7 @@ final class AppSettings: ObservableObject {
         contentSearchExcludedPaths = defaults.stringArray(forKey: Key.contentSearchExcludedPaths) ?? excluded
         contentIndexRoots = defaults.stringArray(forKey: Key.contentIndexRoots) ?? fallbackRoots
         contentExcludedPaths = defaults.stringArray(forKey: Key.contentExcludedPaths) ?? excluded
-        contentMaxFileSizeMB = defaults.object(forKey: Key.contentMaxFileSizeMB) as? Double ?? 1.0
+        contentMaxFileSizeMB = Self.normalizedContentFileSize(defaults.object(forKey: Key.contentMaxFileSizeMB) as? Double ?? 1.0)
         searchHistoryEnabled = defaults.object(forKey: Key.searchHistoryEnabled) as? Bool ?? true
         searchHistoryLimit = clamped(defaults.object(forKey: Key.searchHistoryLimit) as? Int ?? 50, 10, 200)
         showPath = defaults.object(forKey: Key.showPath) as? Bool ?? true
@@ -457,6 +528,8 @@ final class AppSettings: ObservableObject {
             sortField: sortField,
             sortAscending: sortAscending,
             contentIndexingEnabled: contentIndexingEnabled,
+            contentSearchIncludesFilenames: contentSearchIncludesFilenames,
+            allowShortContentQueries: allowShortContentQueries,
             contentSearchUsesIndexRoots: contentSearchUsesIndexRoots,
             contentSearchUsesIndexExclusions: contentSearchUsesIndexExclusions,
             contentSearchRoots: normalizedPaths(contentSearchUsesIndexRoots ? indexRoots : contentSearchRoots),
@@ -467,7 +540,7 @@ final class AppSettings: ObservableObject {
                 customRoots: contentSearchRoots
             )),
             contentExcludedPaths: normalizedPaths(contentSearchUsesIndexExclusions ? excludedPaths : contentSearchExcludedPaths),
-            contentMaxFileSizeMB: min(max(contentMaxFileSizeMB, 0.1), 100.0),
+            contentMaxFileSizeMB: Self.normalizedContentFileSize(contentMaxFileSizeMB),
             searchHistoryEnabled: searchHistoryEnabled,
             searchHistoryLimit: clamped(searchHistoryLimit, 10, 200),
             showPath: showPath,

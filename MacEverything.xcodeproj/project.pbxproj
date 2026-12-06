@@ -28,7 +28,6 @@
 		A1000010 /* ShortcutSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200001A; };
 		A1000011 /* ContentIndex.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A200001C; };
 		A1000012 /* ContentIndexPersistence.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A200001E; };
-		A1000013 /* ContentResultRow.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200001F; };
 		A1000014 /* ContentSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000020; };
 		A1000015 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A2000021; };
 		A1000016 /* MacSearchBridge+Content.mm in Sources */ = {isa = PBXBuildFile; fileRef = A2000023; };
@@ -44,6 +43,7 @@
 		A1000036 /* Localizable.strings in Resources */ = {isa = PBXBuildFile; fileRef = A9000101; };
 		A1000037 /* AppSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000053; };
 		C1000100 /* ContentRootPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = C2000100; };
+		C1000101 /* SearchMode.swift in Sources */ = {isa = PBXBuildFile; fileRef = C2000101; };
 		A1000038 /* GeneralSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000054; };
 		A1000039 /* ResultListKeyHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000055; };
 		A100003A /* ResultInteraction.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000056; };
@@ -136,7 +136,6 @@
 		A200001C /* ContentIndex.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = ContentIndex.cpp; sourceTree = "<group>"; };
 		A200001D /* ContentIndexPersistence.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = ContentIndexPersistence.h; sourceTree = "<group>"; };
 		A200001E /* ContentIndexPersistence.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = ContentIndexPersistence.cpp; sourceTree = "<group>"; };
-		A200001F /* ContentResultRow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentResultRow.swift; sourceTree = "<group>"; };
 		A2000020 /* ContentSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentSettingsView.swift; sourceTree = "<group>"; };
 		A2000021 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		A2000022 /* MacSearchBridge_Internal.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = MacSearchBridge_Internal.h; sourceTree = "<group>"; };
@@ -183,6 +182,7 @@
 		A2000052 /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/Localizable.strings"; sourceTree = "<group>"; };
 		A2000053 /* AppSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppSettings.swift; sourceTree = "<group>"; };
 		C2000100 /* ContentRootPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentRootPolicy.swift; sourceTree = "<group>"; };
+		C2000101 /* SearchMode.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SearchMode.swift; sourceTree = "<group>"; };
 		A2000054 /* GeneralSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GeneralSettingsView.swift; sourceTree = "<group>"; };
 		A2000055 /* ResultListKeyHandler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ResultListKeyHandler.swift; sourceTree = "<group>"; };
 		A2000056 /* ResultInteraction.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ResultInteraction.swift; sourceTree = "<group>"; };
@@ -357,7 +357,6 @@
 				A2000006 /* PermissionView.swift */,
 				A2000007 /* HotkeyManager.swift */,
 				A200001A /* ShortcutSettingsView.swift */,
-				A200001F /* ContentResultRow.swift */,
 				A2000020 /* ContentSettingsView.swift */,
 				A2000025 /* IndexRefreshThrottle.swift */,
 				A2000026 /* TextHighlight.swift */,
@@ -371,6 +370,7 @@
 				A2000050 /* L10n.swift */,
 				A2000053 /* AppSettings.swift */,
 				C2000100 /* ContentRootPolicy.swift */,
+				C2000101 /* SearchMode.swift */,
 				A2000054 /* GeneralSettingsView.swift */,
 				A200005B /* SearchResultExport.swift */,
 				A200005C /* SearchExportSerializer.swift */,
@@ -601,7 +601,6 @@
 				A1000010 /* ShortcutSettingsView.swift in Sources */,
 				A1000011 /* ContentIndex.cpp in Sources */,
 				A1000012 /* ContentIndexPersistence.cpp in Sources */,
-				A1000013 /* ContentResultRow.swift in Sources */,
 				A1000014 /* ContentSettingsView.swift in Sources */,
 				A1000016 /* MacSearchBridge+Content.mm in Sources */,
 				A1000017 /* SearchEnginePersistence.cpp in Sources */,
@@ -630,6 +629,7 @@
 				A1000035 /* L10n.swift in Sources */,
 				A1000037 /* AppSettings.swift in Sources */,
 				C1000100 /* ContentRootPolicy.swift in Sources */,
+				C1000101 /* SearchMode.swift in Sources */,
 				A1000038 /* GeneralSettingsView.swift in Sources */,
 				A100003F /* SearchResultExport.swift in Sources */,
 				A1000040 /* SearchExportSerializer.swift in Sources */,
@@ -737,6 +737,7 @@
 				CODE_SIGN_ENTITLEMENTS = MacEverything/MacEverything.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
+				ENABLE_DEBUG_DYLIB = NO;
 				ENABLE_HARDENED_RUNTIME = YES;
 				INFOPLIST_FILE = MacEverything/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (

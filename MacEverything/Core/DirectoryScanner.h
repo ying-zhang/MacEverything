@@ -8,6 +8,7 @@
 #include <thread>
 #include <atomic>
 #include <string>
+#include <functional>
 
 namespace PathUtils {
 struct VolumeKindStore;
@@ -17,6 +18,10 @@ struct ScanConfig {
     std::vector<std::string> excludedPaths;
     std::vector<std::string> excludedPatterns;
     std::vector<std::string> systemAllowedPaths;
+    std::function<bool(const std::string&)> pathAllowed;
+    std::vector<std::string> optionalRoots;
+    bool skipOnlyMissingOptionalRoots = false;
+    bool collectChangeTime = false;
     bool includeHidden = false;
     bool includeSystem = false;
     bool includeAppBundleContents = false;
@@ -58,11 +63,9 @@ public:
         queueCV_.notify_all();
     }
     bool isCancelled() const { return cancelled_.load(std::memory_order_relaxed); }
-    // A scan is complete when every requested root was either traversed or
-    // deferred because it is a previously seen local external disk that is
-    // unplugged. An offline network volume, an unknown /Volumes path, and a
-    // missing local folder are hard failures: callers must not replace a
-    // healthy index with that partial result.
+    // A complete scan has no missing required roots, aside from tracked
+    // unplugged local disks. Callers replacing a cache can separately check
+    // whether any optional roots were deferred.
     bool isComplete() const {
         return !cancelled_.load(std::memory_order_relaxed) &&
                rootFailureCount_.load(std::memory_order_acquire) == 0;
@@ -73,6 +76,9 @@ public:
     uint32_t reachableRootCount() const {
         return reachableRootCount_.load(std::memory_order_acquire);
     }
+    size_t unavailableOptionalRootCount() const { return unavailableOptionalRoots_.size(); }
+    const std::vector<std::string>& unavailableOptionalRoots() const { return unavailableOptionalRoots_; }
+    const std::vector<std::string>& deferredVolumeRoots() const { return deferredVolumeRoots_; }
     const Stats& getStats() const { return stats_; }
 
     // Move all per-thread results into a single flat vector. Call after scan completes.
@@ -90,6 +96,8 @@ private:
     std::atomic<bool> done_{false};
     std::atomic<bool> cancelled_{false};
     std::atomic<uint32_t> rootFailureCount_{0};
+    std::vector<std::string> unavailableOptionalRoots_;
+    std::vector<std::string> deferredVolumeRoots_;
     std::atomic<uint32_t> deferredVolumeCount_{0};
     std::atomic<uint32_t> reachableRootCount_{0};
 

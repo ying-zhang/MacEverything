@@ -5,12 +5,12 @@
 "Search filenames (Chinese initials supported; Cmd+N for new search; infile: for content)" = "搜索文件名（支持拼音首字母；Cmd+N新建搜索；infile: 搜索文件内容）";
 "Search filenames (Chinese initials supported; Cmd+N for new search)" = "搜索文件名（支持拼音首字母；Cmd+N新建搜索）";
 "Search filenames (Chinese initials supported; Cmd+N for new tab; infile: for content)" = "搜索文件名（支持拼音首字母；Cmd+N新建标签页；infile: 搜索文件内容）";
-"Search filenames (Chinese initials supported; Cmd+N for new tab)" = "搜索文件名（支持拼音首字母；Cmd+N新建标签页）";
+"Search filenames…" = "搜索文件名（支持拼音首字母；Cmd+N新建标签页）";
 "Scanning... %d items scanned" = "正在扫描... 已扫描 %d 项";
 "Syncing..." = "正在同步...";
 "Live" = "实时";
 "%d files indexed" = "已索引 %d 个文件";
-"%d files indexed (memory %@)" = "已索引 %d 个文件（内存%@）";
+"%d indexed items (memory %@)" = "已索引 %d 项（内存%@）";
 "Content indexing %d/%d" = "内容索引 %d/%d";
 "%d matches" = "%d 个匹配";
 "More than %d results" = "结果超过%d项";
@@ -483,3 +483,73 @@
 "A configured folder is unavailable. Connect the volume or remove the folder from indexed locations, then retry." = "配置的文件夹不可用。请连接该卷，或从索引位置中移除该文件夹，然后重试。";
 "Resolve the reported issue, then retry the index." = "请根据报告的问题处理后重试索引。";
 "Search service unavailable" = "搜索服务不可用";
+
+// Search modes and unified content settings
+"Filename" = "文件名";
+"File Contents" = "文件内容";
+"Last Used Mode" = "上次使用的模式";
+"Search Mode" = "搜索模式";
+"Switch Search Mode" = "切换搜索模式";
+"Search indexed file contents…" = "搜索已索引文件的文本内容…";
+"Index Scope…" = "索引范围…";
+"Open Content Search Settings" = "打开内容搜索设置";
+"Check Index Scope" = "检查索引范围";
+"No files indexed. Configure folders and file types in Content Search settings." = "尚未索引文件，请在内容搜索设置中配置目录和文件类型。";
+"Enter a keyword to search indexed file contents" = "输入关键词搜索已索引文件的文本内容";
+"New Window Search Mode" = "新窗口默认搜索模式";
+"New tabs inherit the current tab’s search mode." = "新标签页继承当前标签页的搜索模式。";
+"Search indexes text in the configured file types and folders. Files outside this scope are not searched." = "仅搜索指定目录和文件类型中已索引的文本内容，范围外的文件不会被搜索。";
+"Apply File Types" = "应用文件类型";
+"Remove extension %@" = "移除扩展名 %@";
+"Searching file contents. Click to search filenames; right-click for settings." = "当前搜索文件内容。点击切换为文件名搜索；右键打开设置。";
+"Searching filenames. Click to search file contents; right-click for settings." = "当前搜索文件名。点击切换为内容搜索；右键打开设置。";
+
+// Content indexing defaults and file size presets
+"Common plain-text types are selected by default. PDF and Office documents are not plain-text files." = "默认选中常见纯文本类型。PDF 和 Office 文档不属于纯文本文件。";
+"Add Common Types" = "添加常见类型";
+"Text & Documents" = "文本与文档";
+"Source Code" = "源代码";
+"Configuration & Web" = "配置与网页";
+"Restore Recommended Types" = "恢复推荐类型";
+"Index files without an extension" = "索引无扩展名文件";
+"Without this option, only named files such as Makefile, Dockerfile, README and LICENSE are included without an extension. Binary files are always skipped." = "关闭时，无扩展名文件仅按完整文件名列表匹配，例如 Makefile、Dockerfile、README、LICENSE。始终跳过检测到的二进制文件。";
+"Files larger than this limit are skipped entirely. 1 MB is recommended for everyday text files." = "超过此大小的文件会被整份跳过。日常文本文件推荐使用 1 MB。";
+"Show matching content snippets" = "显示匹配内容片段";
+"Clear All Types" = "清除全部类型";
+"No file types selected. Content indexing will stop after you apply this change." = "未选择文件类型。应用此更改后，将停止索引文件内容。";
+
+
+"Press Return to search file contents" = "按回车搜索文件内容";
+"The search index is updating." = "搜索索引正在更新。";
+"Retry Search" = "重试搜索";
+
+"Searching file contents..." = "正在搜索文件内容…";
+
+"Types such as env and gitignore also include .env and .gitignore. Hidden files must be enabled in Index settings." = "env、gitignore 等类型也包含 .env、.gitignore；请在索引设置中启用隐藏文件。";
+
+"The keyword is too short. Add more characters, for example abc or 中文." = "关键词太短，请增加字符，例如 abc 或“中文”。";
+
+"Searching... Previous results are shown until the search finishes." = "正在搜索，完成前暂时显示上次结果。";
+
+"Includes items in the filename and content search scopes." = "包含文件名和内容搜索范围内的项目。";
+
+"Allow short content keywords" = "允许短词内容搜索";
+"The global shortcut takes priority. Choose a different shortcut to switch search modes." = "当前组合由全局快捷键使用。请为切换搜索模式选择另一个快捷键。";
+
+"Press Return to search short keywords such as 1 or 12. Common keywords may take longer on network folders." = "输入 1、12 等短词后按回车搜索。常见关键词在网络目录上可能需要更长时间。";
+
+"Short content keywords are disabled. Enable them in Search settings or enter a longer keyword." = "短词内容搜索已关闭，请在“搜索与结果”设置中开启，或输入更长的关键词。";
+
+"Show or Hide MacEverything" = "显示或隐藏 MacEverything";
+
+"Switches filename and content search in the active search window." = "在当前搜索窗口中切换文件名和内容搜索。";
+
+"This shortcut is already in use. Choose another combination." = "此快捷键已被使用，请选择其他组合。";
+"macOS could not register this global shortcut. Choose another combination." = "macOS 无法注册此全局快捷键。请选择其他组合。";
+
+"Also match filenames in content search" = "内容搜索同时匹配文件名";
+"Include filenames" = "同时搜文件名";
+
+"Combines matches from indexed file contents and filenames. Each uses its configured search folders." = "合并已索引正文与文件名的匹配结果，各自使用已配置的搜索目录。";
+
+"Search filenames and indexed contents…" = "搜索文件名和已索引的文本内容…";

@@ -3,98 +3,155 @@ import Carbon.HIToolbox
 
 struct ShortcutSettingsView: View {
     @ObservedObject private var settings = AppSettings.shared
-    @State private var isRecording = false
-    @State private var currentShortcut: String = ""
-    @State private var modifiers: UInt32 = UInt32(optionKey)
-    @State private var keyCode: UInt32 = UInt32(kVK_Space)
+    private enum RecordingTarget { case global, searchMode }
+    @State private var recordingTarget: RecordingTarget?
+    @State private var currentShortcut = ""
+    @State private var modifiers = UInt32(optionKey)
+    @State private var keyCode = UInt32(kVK_Space)
+    @State private var shortcutError = ""
 
     var body: some View {
-        VStack(spacing: 20) {
-            Text(L10n.tr("Global Hotkey Settings"))
-                .font(.title2)
-                .fontWeight(.semibold)
+        VStack(alignment: .leading, spacing: 20) {
+            Text(L10n.tr("Shortcut Settings"))
+                .font(.title2.weight(.semibold))
 
-            Text(L10n.tr("Click the button below and press your desired key combination to set the global hotkey for showing/hiding MacEverything."))
-                .font(.body)
-                .foregroundColor(.secondary)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 360)
-
-            VStack(spacing: 12) {
-                Text(L10n.tr("Current Shortcut"))
-                    .font(.subheadline)
-                    .foregroundColor(.secondary)
-
-                Button(action: {
-                    isRecording.toggle()
-                }) {
-                    Text(isRecording ? L10n.tr("Press a key combination...") : currentShortcut)
-                        .font(.title3)
-                        .fontWeight(.medium)
-                        .foregroundColor(isRecording ? .accentColor : .primary)
-                        .frame(minWidth: 200, minHeight: 40)
-                        .background(
-                            RoundedRectangle(cornerRadius: 8)
-                                .stroke(isRecording ? Color.accentColor : Color.gray.opacity(0.4), lineWidth: isRecording ? 2 : 1)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 8)
-                                        .fill(Color(nsColor: .controlBackgroundColor))
-                                )
-                        )
+            shortcutRow(title: L10n.tr("Show or Hide MacEverything"),
+                        value: currentShortcut, target: .global) {
+                guard settings.searchModeShortcutKeyCode != UInt32(kVK_Space) ||
+                      settings.searchModeShortcutModifiers != UInt32(optionKey) else {
+                    shortcutError = L10n.tr("This shortcut is already in use. Choose another combination.")
+                    return
                 }
-                .buttonStyle(.plain)
+                _ = saveGlobalShortcut(keyCode: UInt32(kVK_Space), modifiers: UInt32(optionKey))
             }
+            Divider()
+            shortcutRow(title: L10n.tr("Switch Search Mode"),
+                        value: describeShortcut(keyCode: settings.searchModeShortcutKeyCode,
+                                                modifiers: settings.searchModeShortcutModifiers),
+                        target: .searchMode) {
+                guard keyCode != UInt32(kVK_ANSI_F) || modifiers != UInt32(cmdKey | optionKey) else {
+                    shortcutError = L10n.tr("This shortcut is already in use. Choose another combination.")
+                    return
+                }
+                settings.searchModeShortcutKeyCode = UInt32(kVK_ANSI_F)
+                settings.searchModeShortcutModifiers = UInt32(cmdKey | optionKey)
+                settings.searchModeShortcutCharacter = "f"
+            }
+            Text(L10n.tr("Switches filename and content search in the active search window."))
+                .font(.caption)
+                .foregroundColor(.secondary)
 
-            if isRecording {
+            if !shortcutError.isEmpty {
+                Text(shortcutError).font(.caption).foregroundColor(.red)
+            } else if keyCode == settings.searchModeShortcutKeyCode &&
+                        modifiers == settings.searchModeShortcutModifiers {
+                Text(L10n.tr("The global shortcut takes priority. Choose a different shortcut to switch search modes."))
+                    .font(.caption).foregroundColor(.secondary)
+            }
+            if let target = recordingTarget {
                 ShortcutRecorderView(
-                    onKeyCombo: { newKeyCode, newModifiers in
-                        keyCode = newKeyCode
-                        modifiers = newModifiers
-                        currentShortcut = describeShortcut(keyCode: newKeyCode, modifiers: newModifiers)
-                        isRecording = false
-                        saveAndApply()
+                    onKeyCombo: { newKeyCode, newModifiers, character in
+                        let conflictsWithOtherShortcut = target == .searchMode
+                            ? newKeyCode == keyCode && newModifiers == modifiers
+                            : newKeyCode == settings.searchModeShortcutKeyCode && newModifiers == settings.searchModeShortcutModifiers
+                        let unchanged = target == .searchMode &&
+                            newKeyCode == settings.searchModeShortcutKeyCode &&
+                            newModifiers == settings.searchModeShortcutModifiers &&
+                            character == settings.searchModeShortcutCharacter
+                        if conflictsWithOtherShortcut || (!unchanged && menuUses(character: character, modifiers: newModifiers)) {
+                            shortcutError = L10n.tr("This shortcut is already in use. Choose another combination.")
+                            return
+                        }
+                        if target == .global {
+                            guard saveGlobalShortcut(keyCode: newKeyCode, modifiers: newModifiers) else { return }
+                        } else {
+                            settings.searchModeShortcutKeyCode = newKeyCode
+                            settings.searchModeShortcutModifiers = newModifiers
+                            settings.searchModeShortcutCharacter = character
+                        }
+                        recordingTarget = nil
+                        shortcutError = ""
                     },
-                    onCancel: {
-                        isRecording = false
-                    }
+                    onCancel: { recordingTarget = nil; shortcutError = "" }
                 )
                 .frame(width: 0, height: 0)
+                .id(target)
             }
+            HStack {
+                Spacer()
+                Button(L10n.tr("Close")) { NSApp.keyWindow?.close() }
+                    .keyboardShortcut(.cancelAction)
+            }
+        }
+        .padding(24)
+        .frame(width: 440)
+        .onAppear { loadSaved() }
+    }
 
-            HStack(spacing: 16) {
+    private func shortcutRow(title: String, value: String, target: RecordingTarget,
+                             reset: @escaping () -> Void) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title).font(.headline)
+            HStack {
+                Button {
+                    shortcutError = ""
+                    recordingTarget = recordingTarget == target ? nil : target
+                } label: {
+                    Text(recordingTarget == target ? L10n.tr("Press a key combination...") : value)
+                        .font(.system(.body, design: .monospaced))
+                        .foregroundColor(recordingTarget == target ? .accentColor : .primary)
+                        .frame(maxWidth: .infinity, minHeight: 36)
+                        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+                        .overlay(RoundedRectangle(cornerRadius: 8)
+                            .strokeBorder(recordingTarget == target ? Color.accentColor : Color.secondary.opacity(0.35)))
+                }
+                .buttonStyle(.plain)
                 Button(L10n.tr("Reset to Default")) {
-                    keyCode = UInt32(kVK_Space)
-                    modifiers = UInt32(optionKey)
-                    currentShortcut = describeShortcut(keyCode: keyCode, modifiers: modifiers)
-                    saveAndApply()
+                    recordingTarget = nil
+                    shortcutError = ""
+                    reset()
                 }
-
-                Button(L10n.tr("Close")) {
-                    NSApp.keyWindow?.close()
-                }
-                .keyboardShortcut(.cancelAction)
             }
         }
-        .padding(30)
-        .frame(width: 440, height: 280)
-        .onAppear {
-            loadSaved()
+    }
+
+    private func menuUses(character: String, modifiers: UInt32) -> Bool {
+        var flags: NSEvent.ModifierFlags = []
+        if modifiers & UInt32(cmdKey) != 0 { flags.insert(.command) }
+        if modifiers & UInt32(optionKey) != 0 { flags.insert(.option) }
+        if modifiers & UInt32(controlKey) != 0 { flags.insert(.control) }
+        if modifiers & UInt32(shiftKey) != 0 { flags.insert(.shift) }
+        func containsShortcut(_ menu: NSMenu) -> Bool {
+            menu.items.contains { item in
+                if let submenu = item.submenu, containsShortcut(submenu) { return true }
+                return !item.keyEquivalent.isEmpty && item.keyEquivalent.lowercased() == character &&
+                    item.keyEquivalentModifierMask.intersection([.command, .option, .control, .shift]) == flags
+            }
         }
+        return NSApp.mainMenu.map(containsShortcut) ?? false
     }
 
     private func loadSaved() {
         let defaults = UserDefaults.standard
         if defaults.object(forKey: "hotkeyKeyCode") != nil {
-            keyCode = UInt32(defaults.integer(forKey: "hotkeyKeyCode"))
-            modifiers = UInt32(defaults.integer(forKey: "hotkeyModifiers"))
+            keyCode = UInt32(clamping: defaults.integer(forKey: "hotkeyKeyCode"))
+            modifiers = UInt32(clamping: defaults.integer(forKey: "hotkeyModifiers"))
         }
         currentShortcut = describeShortcut(keyCode: keyCode, modifiers: modifiers)
     }
 
-    private func saveAndApply() {
+    private func saveGlobalShortcut(keyCode: UInt32, modifiers: UInt32) -> Bool {
+        guard let delegate = NSApp.delegate as? AppDelegate,
+              delegate.replaceGlobalShortcut(keyCode: keyCode, modifiers: modifiers) else {
+            shortcutError = L10n.tr("macOS could not register this global shortcut. Choose another combination.")
+            return false
+        }
+        self.keyCode = keyCode
+        self.modifiers = modifiers
+        currentShortcut = describeShortcut(keyCode: keyCode, modifiers: modifiers)
         UserDefaults.standard.set(Int(keyCode), forKey: "hotkeyKeyCode")
         UserDefaults.standard.set(Int(modifiers), forKey: "hotkeyModifiers")
-        NotificationCenter.default.post(name: .hotkeyChanged, object: nil)
+        return true
     }
 }
 
@@ -175,7 +232,7 @@ func describeShortcut(keyCode: UInt32, modifiers: UInt32) -> String {
 
 // NSView-based key recorder to capture raw key events
 struct ShortcutRecorderView: NSViewRepresentable {
-    var onKeyCombo: (UInt32, UInt32) -> Void
+    var onKeyCombo: (UInt32, UInt32, String) -> Void
     var onCancel: () -> Void
 
     func makeNSView(context: Context) -> ShortcutRecorderNSView {
@@ -195,10 +252,16 @@ struct ShortcutRecorderView: NSViewRepresentable {
 }
 
 class ShortcutRecorderNSView: NSView {
-    var onKeyCombo: ((UInt32, UInt32) -> Void)?
+    var onKeyCombo: ((UInt32, UInt32, String) -> Void)?
     var onCancel: (() -> Void)?
 
     override var acceptsFirstResponder: Bool { true }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard window?.firstResponder === self else { return false }
+        keyDown(with: event)
+        return true
+    }
 
     override func keyDown(with event: NSEvent) {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -226,7 +289,11 @@ class ShortcutRecorderNSView: NSView {
             return
         }
 
-        onKeyCombo?(UInt32(event.keyCode), carbonModifiers)
+        guard let character = event.characters(byApplyingModifiers: [])?.lowercased(), character.count == 1 else {
+            NSSound.beep()
+            return
+        }
+        onKeyCombo?(UInt32(event.keyCode), carbonModifiers, character)
     }
 
     override func flagsChanged(with event: NSEvent) {
@@ -244,11 +311,15 @@ class ShortcutRecorderNSView: NSView {
             (UInt32(kVK_ANSI_H), cmdOnly),     // Cmd+H
             (UInt32(kVK_ANSI_M), cmdOnly),     // Cmd+M
             (UInt32(kVK_ANSI_Q), cmdShift),    // Cmd+Shift+Q (logout)
+            (UInt32(kVK_ANSI_A), cmdOnly),     // Cmd+A
+            (UInt32(kVK_ANSI_C), cmdOnly),     // Cmd+C
+            (UInt32(kVK_ANSI_F), cmdOnly),     // Cmd+F
+            (UInt32(kVK_ANSI_N), cmdOnly),     // Cmd+N
+            (UInt32(kVK_ANSI_S), cmdOnly),     // Cmd+S
+            (UInt32(kVK_ANSI_V), cmdOnly),     // Cmd+V
+            (UInt32(kVK_ANSI_X), cmdOnly),     // Cmd+X
+            (UInt32(kVK_ANSI_Z), cmdOnly),     // Cmd+Z
         ]
         return reserved.contains { $0.0 == keyCode && $0.1 == modifiers }
     }
-}
-
-extension Notification.Name {
-    static let hotkeyChanged = Notification.Name("hotkeyChanged")
 }

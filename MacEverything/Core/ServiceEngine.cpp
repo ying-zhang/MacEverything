@@ -21,65 +21,6 @@ SearchEngineOptions searchOptionsFromConfig(const ServiceConfig& config) {
     return options;
 }
 
-/// Like pathContainsOrEquals, but also matches when `parent` uses a symlinked
-/// spelling while `child` uses the real path. FSEvents reports real paths
-/// (e.g. /private/tmp for /tmp, /private/var for /var), so a configured root
-/// spelled "/tmp/foo" would otherwise fail to match an event path
-/// "/private/tmp/foo/bar". Resolves the parent (which must exist) and retries.
-static bool pathContainsOrEqualsReal(const std::string& parent, const std::string& child) {
-    if (PathUtils::pathContainsOrEquals(parent, child)) return true;
-    std::error_code ec;
-    fs::path real = fs::canonical(parent, ec);
-    if (!ec) return PathUtils::pathContainsOrEquals(real.string(), child);
-    return false;
-}
-
-bool pathContainsComponentPath(const std::string& path, const std::string& componentPath) {
-    if (componentPath.empty()) return false;
-    size_t pos = path.find(componentPath);
-    while (pos != std::string::npos) {
-        const bool startsAtComponent = pos == 0 || path[pos - 1] == '/';
-        const size_t end = pos + componentPath.size();
-        const bool endsAtComponent = end == path.size() || path[end] == '/';
-        if (startsAtComponent && endsAtComponent) {
-            return true;
-        }
-        pos = path.find(componentPath, pos + 1);
-    }
-    return false;
-}
-
-bool isSystemFilteredPath(const std::string& path) {
-    return path == "/System" ||
-           path.rfind("/System/", 0) == 0 ||
-           path == "/private/var" ||
-           path.rfind("/private/var/", 0) == 0 ||
-           pathContainsComponentPath(path, "Library/Caches") ||
-           pathContainsComponentPath(path, ".Spotlight-V100") ||
-           pathContainsComponentPath(path, ".fseventsd") ||
-           pathContainsComponentPath(path, ".Trashes");
-}
-
-std::vector<std::string> systemAllowedPathsForRoots(const std::vector<std::string>& roots) {
-    std::vector<std::string> allowed;
-    allowed.reserve(roots.size());
-    for (const auto& root : roots) {
-        if (!root.empty() && root != "/" && isSystemFilteredPath(root)) {
-            allowed.push_back(root);
-        }
-    }
-    return allowed;
-}
-
-bool hasSystemAllowedPath(const std::vector<std::string>& roots, const std::string& path) {
-    for (const auto& allowed : systemAllowedPathsForRoots(roots)) {
-        if (PathUtils::pathContainsOrEquals(allowed, path)) {
-            return true;
-        }
-    }
-    return false;
-}
-
 std::vector<std::string> exclusionsForRoots(const std::vector<std::string>& roots,
                                             const std::vector<std::string>& excludedPaths) {
     std::vector<std::string> filtered;
@@ -104,6 +45,50 @@ std::vector<std::string> exclusionsForRoots(const std::vector<std::string>& root
     return filtered;
 }
 
+
+struct ConfiguredPathScope {
+    std::vector<std::string> roots;
+    std::vector<std::string> excluded;
+    std::vector<std::string> systemAllowed;
+    std::vector<std::string> patterns;
+    bool includeHidden;
+    bool includeSystem;
+
+    ConfiguredPathScope(const ServiceConfig& cfg, bool forContent)
+        : roots(forContent && (!cfg.contentRoots.empty() || !cfg.contentRootsUseMainIndex) ? cfg.contentRoots :
+                (!cfg.scanRoots.empty() ? cfg.scanRoots : std::vector<std::string>{cfg.scanRoot})),
+          excluded(exclusionsForRoots(roots, forContent ? cfg.contentExcludedPaths : cfg.excludedPaths)),
+          systemAllowed(PathUtils::systemAllowedPathsForRoots(roots)), patterns(cfg.excludedPatterns),
+          includeHidden(cfg.includeHidden), includeSystem(cfg.includeSystem) {
+        auto addRealPaths = [](std::vector<std::string>& paths) {
+            const auto originals = paths;
+            for (const auto& path : originals) {
+                std::error_code ec;
+                auto real = fs::canonical(path, ec);
+                if (!ec && real.string() != path) paths.push_back(real.string());
+            }
+        };
+        addRealPaths(roots); addRealPaths(excluded); addRealPaths(systemAllowed);
+    }
+
+    bool allows(const std::string& path) const {
+        auto in = [&](const auto& paths) {
+            return std::any_of(paths.begin(), paths.end(), [&](const auto& root) {
+                return PathUtils::pathContainsOrEquals(root, path);
+            });
+        };
+        if (!in(roots) || in(excluded)) return false;
+        const auto slash = path.rfind('/');
+        const auto name = path.substr(slash == std::string::npos ? 0 : slash + 1);
+        if (!includeHidden && !name.empty() && name.front() == '.') return false;
+        if (!includeSystem && PathUtils::isSystemFilteredPath(path) && !in(systemAllowed)) return false;
+        for (const auto& pattern : patterns) {
+            if (!pattern.empty() && fnmatch(pattern.c_str(), name.c_str(), FNM_CASEFOLD) == 0) return false;
+        }
+        return true;
+    }
+};
+
 } // namespace
 
 // ═══════════════════════════════════════════════════════
@@ -114,10 +99,17 @@ ServiceEngine::ServiceEngine(const ServiceConfig& config)
     : config_(config),
       volumeKinds_(std::make_unique<PathUtils::VolumeKindStore>())
 {
+    const ConfiguredPathScope filenameScope(config_, false), contentScope(config_, true);
+    filenamePathAllowed_ = [filenameScope](const std::string& path) { return filenameScope.allows(path); };
+    contentPathAllowed_ = [contentScope](const std::string& path) { return contentScope.allows(path); };
     useVolumeKindStore(config_);
     engine_ = std::make_shared<SearchEngine>(searchOptionsFromConfig(config_));
     watcher_ = std::make_shared<FileSystemWatcher>("live");
     contentIndex_ = std::make_shared<ContentIndex>();
+    // Configuration is available even when indexing is disabled or no base exists.
+    if (!config_.cachePath.empty()) {
+        contentIndex_->loadFromFile(config_.cachePath + "/content_index.bin.config");
+    }
     mutationQueue_ = dispatch_queue_create("com.maceverything.mutation", DISPATCH_QUEUE_SERIAL);
     dispatch_queue_set_specific(mutationQueue_, this, this, nullptr);
     backgroundGroup_ = dispatch_group_create();
@@ -137,15 +129,37 @@ ServiceConfig ServiceEngine::safeConfig() const {
 void ServiceEngine::updateConfig(const ServiceConfig& config) {
     bool restartHttp;
     bool rootsChanged;
+    bool contentScopeChanged;
+    bool reconcileContentScope;
+    const ConfiguredPathScope filenameScope(config, false), contentScope(config, true);
     {
+        std::lock_guard scopeLock(scopeMutationMutex_);
         std::unique_lock lock(configMutex_);
         restartHttp = config_.httpPort != config.httpPort ||
                       config_.httpAuthenticationEnabled != config.httpAuthenticationEnabled;
+        contentScopeChanged = config_.contentRoots != config.contentRoots ||
+                              config_.contentRootsUseMainIndex != config.contentRootsUseMainIndex ||
+                              config_.contentExcludedPaths != config.contentExcludedPaths ||
+                              config_.contentIndexingEnabled != config.contentIndexingEnabled;
         rootsChanged = config_.scanRoots != config.scanRoots ||
-                       config_.scanRoot != config.scanRoot;
+                       config_.scanRoot != config.scanRoot || contentScopeChanged;
         config_ = config;
+        filenamePathAllowed_ = [filenameScope](const std::string& path) { return filenameScope.allows(path); };
+        contentPathAllowed_ = [contentScope](const std::string& path) { return contentScope.allows(path); };
+        reconcileContentScope = contentScopeChanged &&
+            (lifecycleBusy() || startupCompleted_.load(std::memory_order_acquire));
+        if (reconcileContentScope) contentScopePrunePending_.store(true, std::memory_order_release);
     }
     useVolumeKindStore(config);
+    if (auto engine = safeEngine()) applyFilenameScope(engine);
+    if (contentScopeChanged) {
+        cancelContentIndexing_.store(true, std::memory_order_release);
+        contentIndexGeneration_.fetch_add(1, std::memory_order_acq_rel);
+        contentRebuildRevision_.fetch_add(1, std::memory_order_acq_rel);
+    }
+    if (reconcileContentScope && startupCompleted_.load(std::memory_order_acquire)) {
+        enqueueMutation(^{ this->pruneOutOfScopeRecords(); });
+    }
 
     if (restartHttp) {
         stopHttpServer();
@@ -161,6 +175,14 @@ void ServiceEngine::updateConfig(const ServiceConfig& config) {
 
     if (rootsChanged && isMonitoring_.load(std::memory_order_relaxed)) {
         restartMonitoring();
+    }
+    // Content roots may be outside the filename scope. Discover their metadata
+    // before content indexing, including when a user adds a root at runtime.
+    if (reconcileContentScope && config.contentIndexingEnabled) {
+        for (const auto& root : config.contentRoots) {
+            if (startupCompleted_.load(std::memory_order_acquire)) rescanSubtree(root);
+            else deferVolumeRescan(root, {});
+        }
     }
 }
 
@@ -282,6 +304,7 @@ std::shared_ptr<SearchEngine> ServiceEngine::safeEngine() {
 
 void ServiceEngine::setEngine(std::shared_ptr<SearchEngine> engine) {
     std::unique_lock lock(engineMutex_);
+    applyFilenameScope(engine);
     engine_ = engine;
 }
 
@@ -458,7 +481,7 @@ void ServiceEngine::startFullScan(StartupCallback completion) {
     }
 
     auto roots = effectiveScanRoots();
-    auto scannerConfig = scanConfigForRoots(roots);
+    auto scannerConfig = scanConfigWithOptionalContentRoots(roots);
     LOG_INFO("ServiceEngine", "startFullScan from " << roots.size() << " root(s)");
 
     dispatch_group_async(backgroundGroup_, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -526,7 +549,6 @@ void ServiceEngine::startFullScan(StartupCallback completion) {
             // replayed by the watcher started below.
             this->retireDeferredEventSnapshotUnlocked();
             this->setEngine(engine);
-            this->isScanning_.store(false, std::memory_order_relaxed);
         }
         // The classification file must describe the index that was published.
         // A superseded scan returns above, before setEngine().
@@ -540,25 +562,29 @@ void ServiceEngine::startFullScan(StartupCallback completion) {
         // callback sets the flag too; a direct startFullScan caller does not.
         // A superseded scan must not start its own watcher, but it may drain
         // work that the current lifecycle is already idle enough to accept.
-        if (this->isGenerationCurrent(generation)) {
+        {
+            std::lock_guard<std::mutex> stateLock(this->lifecycleStateMutex_);
+            if (!this->isGenerationCurrent(generation)) return;
             this->startupCompleted_.store(true, std::memory_order_release);
+            this->isScanning_.store(false, std::memory_order_release);
+        }
+        if (this->isGenerationCurrent(generation)) {
             if (this->armVolumeMonitoringBeforeReplay_.exchange(false, std::memory_order_acq_rel)) {
                 this->startOrRestartVolumeMonitoring();
             }
-            if (config.realtimeMonitoring) {
+            if (this->safeConfig().realtimeMonitoring) {
                 this->startMonitoring(scanStartEventId);
             }
         }
-        this->applyDeferredVolumeWork();
-
-        // Content indexing in background
-        dispatch_group_async(this->backgroundGroup_, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-            if (!this->isGenerationCurrent(generation)) return;
-            if (config.contentIndexingEnabled) {
-                this->setupContentPersistence();
-                this->startContentIndexing();
-            }
+        // Set up persistence before queued directory rescans can write postings.
+        this->enqueueMutation(^{
+            if (!this->isGenerationCurrent(generation) || this->lifecycleBusy() ||
+                !this->safeConfig().contentIndexingEnabled ||
+                this->isContentIndexing_.load(std::memory_order_acquire)) return;
+            if (!this->safeContentPersistence()) this->setupContentPersistence();
+            this->startContentIndexing();
         });
+        this->applyDeferredVolumeWork();
     });
 }
 
@@ -729,10 +755,11 @@ void ServiceEngine::rebuildIndex(StartupCallback completion) {
     }
 
     // Rebuild replaces the in-memory engine and removes persisted files before
-    // scanning. A previously seen local external disk may be unplugged and is
-    // indexed again when it mounts. An offline NAS, an unknown /Volumes path,
-    // or a missing local folder blocks the rebuild so the last index survives.
-    for (const auto& root : effectiveScanRoots()) {
+    // scanning. Require the filename roots here. The subsequent startup scan
+    // already defers unavailable content-only roots until they can be scanned.
+    const auto filenameRoots = config.scanRoots.empty()
+        ? std::vector<std::string>{config.scanRoot} : config.scanRoots;
+    for (const auto& root : filenameRoots) {
         struct stat rootStat{};
         if (stat(root.c_str(), &rootStat) == 0 && S_ISDIR(rootStat.st_mode)) continue;
         if (PathUtils::isUnpluggedRemovableVolume(ownVolumeKinds(), root)) {
@@ -1097,20 +1124,37 @@ void ServiceEngine::backgroundSyncEngine(
         // Replay them from this id once the replacement is published.
         const FSEventStreamEventId scanStartEventId =
             FileSystemWatcher::getCurrentSystemEventId();
-        scanner->scan(this->effectiveScanRoots(), this->scanConfig());
+        const auto scanRoots = this->effectiveScanRoots();
+        scanner->scan(scanRoots, this->scanConfigWithOptionalContentRoots(scanRoots));
         dispatch_source_cancel(timer);
         dispatch_release(timer);
         this->unregisterScanner(scanner);
         if (!this->isGenerationCurrent(generation)) return;
 
-        if (!scanner->isComplete()) {
-            const auto& stats = scanner->getStats();
-            LOG_ERROR("ServiceEngine", "Background scan incomplete; preserving cached index ("
-                      << stats.errorCount.load(std::memory_order_relaxed) << " errors)");
+        if (!scanner->isComplete() || scanner->unavailableOptionalRootCount() > 0) {
+            LOG_WARN("ServiceEngine", "Background scan incomplete; preserving cached index ("
+                     << scanner->getStats().errorCount.load(std::memory_order_relaxed) << " errors, "
+                     << scanner->unavailableOptionalRootCount() << " unavailable content roots)");
             {
                 std::lock_guard<std::mutex> stateLock(this->lifecycleStateMutex_);
                 if (!this->isGenerationCurrent(generation)) return;
                 this->isSyncing_.store(false, std::memory_order_release);
+            }
+            if (scanner->unavailableOptionalRootCount() > 0 && scanner->isComplete()) {
+                // A partial replacement would erase previously cached content roots.
+                // Reconcile reachable roots in place and restore normal monitoring.
+                if (config.realtimeMonitoring) {
+                    this->startMonitoring(scanStartEventId == 0
+                        ? kFSEventStreamEventIdSinceNow : scanStartEventId);
+                }
+                if (config.automaticMaintenanceEnabled) {
+                    sharedPersistence->startAutoCompaction(300.0, this->watcher_);
+                }
+                for (const auto& root : scanRoots) {
+                    if (PathUtils::isReachableDirectory(root)) this->rescanSubtree(root);
+                }
+                if (config.contentIndexingEnabled) this->startContentIndexing();
+                if (this->onIndexChanged) this->onIndexChanged();
             }
             this->applyDeferredVolumeWork();
             return;
@@ -1228,77 +1272,110 @@ void ServiceEngine::compactIndex() {
     }
 }
 
+void ServiceEngine::applyFilenameScope(const std::shared_ptr<SearchEngine>& engine) const {
+    if (!engine) return;
+    const auto cfg = safeConfig();
+    auto roots = !cfg.scanRoots.empty() ? cfg.scanRoots : std::vector<std::string>{cfg.scanRoot};
+    auto excluded = exclusionsForRoots(roots, cfg.excludedPaths);
+    auto addAliases = [](std::vector<std::string>& paths) {
+        auto originals = paths;
+        for (const auto& path : originals) {
+            std::error_code ec;
+            auto real = fs::canonical(path, ec);
+            if (!ec && real.string() != path) paths.push_back(real.string());
+        }
+    };
+    addAliases(roots); addAliases(excluded);
+    auto systemAllowed = PathUtils::systemAllowedPathsForRoots(roots);
+    engine->setFilenameScope(std::move(roots), std::move(excluded),
+                             cfg.includeSystem, std::move(systemAllowed));
+}
+
+void ServiceEngine::pruneOutOfScopeRecords() {
+    std::lock_guard<std::mutex> stateLock(lifecycleStateMutex_);
+    if (shuttingDown_.load(std::memory_order_acquire) || lifecycleBusy()) return;
+    cancelContentIndexing_.store(true, std::memory_order_release);
+    dispatch_group_wait(contentIndexingGroup_, DISPATCH_TIME_FOREVER);
+    auto engine = safeEngine();
+    auto content = safeContentIndex();
+    auto persistence = safeContentPersistence();
+    if (!engine) return;
+    {
+        std::lock_guard scopeLock(scopeMutationMutex_);
+        contentScopePrunePending_.store(false, std::memory_order_release);
+        const bool contentEnabled = safeConfig().contentIndexingEnabled;
+        const auto records = engine->exportRecords();
+        for (const auto& record : records) {
+            const auto path = SearchEngine::makeFullPath(record.path, record.name);
+            const bool contentAllowed = contentEnabled && contentPathAllowed_(path);
+            const bool keepMetadata = filenamePathAllowed_(path) || contentAllowed;
+            const bool keepContent = keepMetadata && (!contentEnabled || contentAllowed);
+            if (!keepContent && content) {
+                const auto index = engine->indexForPath(path);
+                if (content->isFileIndexed(index)) {
+                    content->removeFile(index);
+                    if (persistence) persistence->walAppendRemove(index, path);
+                }
+            }
+            if (!keepMetadata) engine->removeByPath(path);
+        }
+    }
+    if (safeConfig().contentIndexingEnabled) {
+        if (!safeContentPersistence()) setupContentPersistence();
+        startContentIndexing();
+    }
+    if (onIndexChanged) onIndexChanged();
+}
+
 std::vector<std::string> ServiceEngine::effectiveScanRoots() const {
     std::shared_lock lock(configMutex_);
-    if (!config_.scanRoots.empty()) return config_.scanRoots;
-    return {config_.scanRoot};
+    auto roots = !config_.scanRoots.empty() ? config_.scanRoots : std::vector<std::string>{config_.scanRoot};
+    if (config_.contentIndexingEnabled) {
+        for (const auto& root : config_.contentRoots) {
+            if (std::find(roots.begin(), roots.end(), root) == roots.end()) roots.push_back(root);
+        }
+    }
+    return roots;
 }
 
 ScanConfig ServiceEngine::scanConfigForRoots(const std::vector<std::string>& roots) const {
     auto cfg = safeConfig();
     ScanConfig config;
-    config.excludedPaths = exclusionsForRoots(roots, cfg.excludedPaths);
+    // Folder exclusions belong to individual scopes. Do not apply the filename
+    // list again after the union predicate accepted a content-only path.
     config.excludedPatterns = cfg.excludedPatterns;
-    config.systemAllowedPaths = systemAllowedPathsForRoots(roots);
+    config.systemAllowedPaths = PathUtils::systemAllowedPathsForRoots(roots);
     config.includeHidden = cfg.includeHidden;
     config.includeSystem = cfg.includeSystem;
     config.includeAppBundleContents = cfg.includeAppBundleContents;
     config.volumeKinds = volumeKinds_.get();
+    const ConfiguredPathScope filenameScope(cfg, false);
+    const ConfiguredPathScope contentScope(cfg, true);
+    config.pathAllowed = [filenameScope, contentScope, enabled = cfg.contentIndexingEnabled](const std::string& path) {
+        return filenameScope.allows(path) || (enabled && contentScope.allows(path));
+    };
     return config;
 }
 
-ScanConfig ServiceEngine::scanConfig() const {
-    return scanConfigForRoots(effectiveScanRoots());
+ScanConfig ServiceEngine::scanConfigWithOptionalContentRoots(const std::vector<std::string>& roots) const {
+    auto config = scanConfigForRoots(roots);
+    const auto cfg = safeConfig();
+    const auto filenameRoots = cfg.scanRoots.empty() ? std::vector<std::string>{cfg.scanRoot} : cfg.scanRoots;
+    for (const auto& root : cfg.contentRoots) {
+        if (std::none_of(filenameRoots.begin(), filenameRoots.end(), [&](const auto& filenameRoot) {
+                return PathUtils::trimTrailingSlash(filenameRoot) == PathUtils::trimTrailingSlash(root);
+            })) {
+            config.optionalRoots.push_back(root);
+        }
+    }
+    return config;
 }
 
-bool ServiceEngine::isPathAllowedByConfig(const std::string& path, bool forContent) const {
-    auto cfg = safeConfig();
-
-    std::vector<std::string> roots;
-    if (forContent && !cfg.contentRoots.empty()) {
-        roots = cfg.contentRoots;
-    } else if (!cfg.scanRoots.empty()) {
-        roots = cfg.scanRoots;
-    } else {
-        roots = {cfg.scanRoot};
-    }
-
-    bool insideRoot = roots.empty();
-    for (const auto& root : roots) {
-        if (pathContainsOrEqualsReal(root, path)) {
-            insideRoot = true;
-            break;
-        }
-    }
-    if (!insideRoot) return false;
-
-    std::vector<std::string> excluded = exclusionsForRoots(roots, cfg.excludedPaths);
-    if (forContent) {
-        auto contentExcluded = exclusionsForRoots(roots, cfg.contentExcludedPaths);
-        excluded.insert(excluded.end(), contentExcluded.begin(), contentExcluded.end());
-    }
-    for (const auto& ex : excluded) {
-        if (ex.empty()) continue;
-        if (pathContainsOrEqualsReal(ex, path)) {
-            return false;
-        }
-    }
-
-    size_t slash = path.rfind('/');
-    std::string name = slash == std::string::npos ? path : path.substr(slash + 1);
-    if (!cfg.includeHidden && !name.empty() && name[0] == '.') return false;
-    if (!cfg.includeSystem &&
-        isSystemFilteredPath(path) &&
-        !hasSystemAllowedPath(roots, path)) {
-        return false;
-    }
-
-    for (const auto& pattern : cfg.excludedPatterns) {
-        if (!pattern.empty() && fnmatch(pattern.c_str(), name.c_str(), FNM_CASEFOLD) == 0) {
-            return false;
-        }
-    }
-    return true;
+bool ServiceEngine::isPathAllowedByConfig(const std::string& path, bool forContent, bool includeContentRoots) const {
+    std::shared_lock lock(configMutex_);
+    if (forContent) return config_.contentIndexingEnabled && contentPathAllowed_(path);
+    return filenamePathAllowed_(path) ||
+        (includeContentRoots && config_.contentIndexingEnabled && contentPathAllowed_(path));
 }
 
 std::string ServiceEngine::configSignature() const {
@@ -1313,8 +1390,15 @@ std::string ServiceEngine::configSignature() const {
     };
 
     std::ostringstream out;
-    out << "v3|roots=";
+    out << "v5|roots=";
     appendList(out, roots);
+    out << "|contentRoots=";
+    if (cfg.contentIndexingEnabled) appendList(out, cfg.contentRoots);
+    else appendList(out, {});
+    out << "|contentRootsUseMainIndex=" << cfg.contentRootsUseMainIndex;
+    out << "|contentExcludedPaths=";
+    if (cfg.contentIndexingEnabled) appendList(out, cfg.contentExcludedPaths);
+    else appendList(out, {});
     out << "|excludedPaths=";
     appendList(out, cfg.excludedPaths);
     out << "|excludedPatterns=";

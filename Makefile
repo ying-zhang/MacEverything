@@ -67,7 +67,7 @@ test-tsan: test_all.cpp $(CORE_SRCS)
 # === Test targets ===
 test: test-fast
 
-test-fast: test_all lint-bridge lint-localizations lint-docs test-release-signing test-mace-client test-swift-content-roots test-swift-cli-install test-swift-interaction test-swift-mcp test-swift-export test-swift-highlight test-swift-throttle test-swift-l10n
+test-fast: test-swift-search-mode test_all lint-bridge lint-localizations lint-docs test-release-signing test-mace-client test-swift-content-roots test-swift-cli-install test-swift-interaction test-swift-mcp test-swift-export test-swift-highlight test-swift-throttle test-swift-l10n
 	./test_all --fast --quiet
 
 .PHONY: test-release-signing
@@ -168,3 +168,9 @@ help:
 	@echo "  make benchmark-trigram-simd - Compare scalar, auto-vectorized, and NEON trigram packing"
 	@echo "  make benchmark-posting-simd - Compare scalar and NEON posting-list intersection"
 	@echo "  make clean      - Remove build artifacts"
+
+.PHONY: test-swift-search-mode
+test-swift-search-mode:
+	mkdir -p build/tests
+	xcrun swiftc MacEverything/App/SearchMode.swift tests/test_search_mode.swift -o build/tests/test_search_mode
+	./build/tests/test_search_mode

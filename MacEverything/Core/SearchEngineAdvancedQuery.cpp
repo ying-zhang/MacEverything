@@ -768,22 +768,74 @@ namespace me_test {
     }
 }
 
+SearchEngine::FilenameMatcher SearchEngine::makeLiteralFilenameMatcher(const std::string& keyword) {
+    return [keyword, key = me::literalSearchKey(keyword)](std::string_view name) {
+        return me::findCaseInsensitiveLiteral(name, keyword, key).has_value();
+    };
+}
+
+bool SearchEngine::matchesFilename(uint32_t index, uint64_t expectedGeneration,
+                                   const FilenameMatcher& matcher) const {
+    std::shared_lock lock(mutex_);
+    return compactionGen_.load(std::memory_order_relaxed) == expectedGeneration &&
+        index < types_.size() && types_[index] != 0 &&
+        matcher(origNamePool_.view(index)) && filenameVisibleUnlocked(index);
+}
+
+std::vector<uint32_t> SearchEngine::queryLiteralFilename(const std::string& keyword,
+        const std::string& fileFilter, const std::string& pathFilter,
+        uint32_t maxResults, uint64_t generation,
+        const std::atomic<uint64_t>* cancellation) const {
+    if (keyword.empty()) return {};
+    auto filter = fileFilter.empty() ? QueryNode::makeAnd({}) : QueryParser::parse(fileFilter);
+    if (!filter) return {};
+    const auto matcher = makeLiteralFilenameMatcher(keyword);
+    const auto needle = me::normalizeNFC(me::toLower(pathFilter));
+    auto acceptsFilename = [&](uint32_t index) {
+        if (!matcher(origNamePool_.view(index))) return false;
+        if (needle.empty()) return true;
+        const auto path = makeFullPath(pathPool_.str(pathIndices_[index]), origNamePool_.str(index));
+        return me::normalizeNFC(me::toLower(path)).find(needle) != std::string::npos;
+    };
+    QueryTimingInfo timing;
+    return queryAdvancedNode(std::move(filter), maxResults, true, timing, generation, cancellation,
+                             nullptr, acceptsFilename, keyword);
+}
+
+bool SearchEngine::matchesMetadataFilter(const QueryNode& filter, const FileRecord& record) {
+    const std::string name = me::toLower(record.name);
+    const std::string path = me::toLower(record.path);
+    std::vector<char> pathBuffer;
+    const RegexCache emptyRegexCache;
+    return evalNode(filter, record.type, record.size, record.modTime,
+                    name.data(), static_cast<uint16_t>(name.size()),
+                    path.data(), static_cast<uint16_t>(path.size()), nullptr, 0,
+                    record.name.data(), static_cast<uint16_t>(record.name.size()),
+                    record.path.data(), static_cast<uint16_t>(record.path.size()),
+                    pathBuffer, emptyRegexCache);
+}
+
 std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
                                                    uint32_t maxResults,
                                                    bool useTrigram,
                                                    QueryTimingInfo& timing,
                                                    uint64_t myGen,
                                                    const std::atomic<uint64_t>* genPtr,
-                                                   QueryCandidateScope* scope) const {
-    // If no external generation pointer, create a local dummy (no cancellation)
-    std::atomic<uint64_t> dummyGen{myGen};
-    if (!genPtr) genPtr = &dummyGen;
-
-    auto queryStart = std::chrono::steady_clock::now();
-
-    // Parse the AST
+                                                   QueryCandidateScope* scope,
+                                                   const std::function<bool(uint32_t)>& acceptRecord) const {
     auto ast = QueryParser::parse(input);
     if (!ast) return {};
+    return queryAdvancedNode(std::move(ast), maxResults, useTrigram, timing, myGen, genPtr,
+                             scope, acceptRecord, input);
+}
+
+std::vector<uint32_t> SearchEngine::queryAdvancedNode(std::unique_ptr<QueryNode> ast,
+        uint32_t maxResults, bool useTrigram, QueryTimingInfo& timing, uint64_t myGen,
+        const std::atomic<uint64_t>* genPtr, QueryCandidateScope* scope,
+        const std::function<bool(uint32_t)>& acceptRecord, const std::string& input) const {
+    std::atomic<uint64_t> dummyGen{myGen};
+    if (!genPtr) genPtr = &dummyGen;
+    auto queryStart = std::chrono::steady_clock::now();
 
     // Transform TERM nodes containing '/' into structured path-segment constraints.
     // e.g. TERM("/usr/local/test") → AND(FILTER("__pathseg",[usr,local]), TERM("test"))
@@ -1201,7 +1253,7 @@ std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
                         __builtin_prefetch(namePool.entries() + futureIdx, 0, 0);
                     }
                     uint32_t idx = candidatesData[ci];
-                    if (typesPtr[idx] == 0) continue;
+                    if (typesPtr[idx] == 0 || !filenameVisibleUnlocked(static_cast<uint32_t>(idx))) continue;
                     const char* nd = namePool.data(idx);
                     uint16_t nl = namePool.length(idx);
                     const char* pyd = nullptr;
@@ -1222,6 +1274,7 @@ std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
                                   localPathBuf, regCache)) continue;
                     uint32_t sc = computeMultiTermScore(nd, nl, sTerms,
                                                         static_cast<uint32_t>(opl + 1 + nl));
+                    if (acceptRecord && !acceptRecord(idx)) continue;
                     noteCapturedId(localIds, idx, captureCountPtr, captureLimit, captureExceededPtr);
                     considerMatch(local, {idx, sc}, maxResults);
                 }
@@ -1253,7 +1306,7 @@ std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
                     __builtin_prefetch(namePool_.entries() + futureIdx, 0, 0);
                 }
                 uint32_t idx = candidatesData[ci];
-                if (smallTypesPtr[idx] == 0) continue;
+                if (smallTypesPtr[idx] == 0 || !filenameVisibleUnlocked(idx)) continue;
                 const char* nd = namePool_.data(idx);
                 uint16_t nl = namePool_.length(idx);
                 const char* pyd = nullptr;
@@ -1274,6 +1327,7 @@ std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
                               pathBuf, regexCache)) continue;
                 uint32_t sc = computeMultiTermScore(nd, nl, scoringTerms,
                                                     static_cast<uint32_t>(opl + 1 + nl));
+                if (acceptRecord && !acceptRecord(idx)) continue;
                 noteCapturedId(serialIds, idx, captureCountPtr, captureLimit, captureExceededPtr);
                 considerMatch(merged, {idx, sc}, maxResults);
             }
@@ -1331,11 +1385,12 @@ std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
 
                 // Scalar pre-amble
                 for (; idx < alignedStart; idx++) {
-                    if (typesPtr[idx] == 0) continue;
+                    if (typesPtr[idx] == 0 || !filenameVisibleUnlocked(static_cast<uint32_t>(idx))) continue;
                     if (!evalNode(*astPtr, typesPtr[idx], sizesPtr[idx],
                                   static_cast<time_t>(modTimesPtr[idx]),
                                   nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0,
                                   localPathBuf, regCache)) continue;
+                    if (acceptRecord && !acceptRecord(static_cast<uint32_t>(idx))) continue;
                     uint32_t id = static_cast<uint32_t>(idx);
                     noteCapturedId(localIds, id, captureCountPtr, captureLimit, captureExceededPtr);
                     considerMatch(local, {id, SearchEngine::encodeScore(0, 0, 0)}, maxResults);
@@ -1351,10 +1406,12 @@ std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
                     while (liveMask) {
                         int bit = __builtin_ctz(liveMask);
                         size_t ri = idx + bit;
+                        if (!filenameVisibleUnlocked(static_cast<uint32_t>(ri))) { liveMask &= liveMask - 1; continue; }
                         if (evalNode(*astPtr, typesPtr[ri], sizesPtr[ri],
                                      static_cast<time_t>(modTimesPtr[ri]),
                                      nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0,
-                                     localPathBuf, regCache)) {
+                                     localPathBuf, regCache) &&
+                            (!acceptRecord || acceptRecord(static_cast<uint32_t>(ri)))) {
                             uint32_t id = static_cast<uint32_t>(ri);
                             noteCapturedId(localIds, id, captureCountPtr, captureLimit, captureExceededPtr);
                             considerMatch(local, {id, SearchEngine::encodeScore(0, 0, 0)}, maxResults);
@@ -1365,11 +1422,12 @@ std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
 
                 // Scalar tail
                 for (; idx < end; idx++) {
-                    if (typesPtr[idx] == 0) continue;
+                    if (typesPtr[idx] == 0 || !filenameVisibleUnlocked(static_cast<uint32_t>(idx))) continue;
                     if (!evalNode(*astPtr, typesPtr[idx], sizesPtr[idx],
                                   static_cast<time_t>(modTimesPtr[idx]),
                                   nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0,
                                   localPathBuf, regCache)) continue;
+                    if (acceptRecord && !acceptRecord(static_cast<uint32_t>(idx))) continue;
                     uint32_t id = static_cast<uint32_t>(idx);
                     noteCapturedId(localIds, id, captureCountPtr, captureLimit, captureExceededPtr);
                     considerMatch(local, {id, SearchEngine::encodeScore(0, 0, 0)}, maxResults);
@@ -1379,7 +1437,7 @@ std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
                 for (size_t idx = start; idx < end; idx++) {
                     if ((idx & 4095) == 0 && genPtr->load(std::memory_order_relaxed) != capturedGen) return;
 
-                    if (typesPtr[idx] == 0) continue;
+                    if (typesPtr[idx] == 0 || !filenameVisibleUnlocked(static_cast<uint32_t>(idx))) continue;
                     const char* nd = namePool.data(static_cast<uint32_t>(idx));
                     uint16_t nl = namePool.length(static_cast<uint32_t>(idx));
                     const char* pyd = nullptr;
@@ -1403,6 +1461,7 @@ std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
                     uint32_t sc = computeMultiTermScore(nd, nl, sTerms,
                                                         static_cast<uint32_t>(opl + 1 + nl));
                     uint32_t id = static_cast<uint32_t>(idx);
+                    if (acceptRecord && !acceptRecord(id)) continue;
                     noteCapturedId(localIds, id, captureCountPtr, captureLimit, captureExceededPtr);
                     considerMatch(local, {id, sc}, maxResults);
                 }

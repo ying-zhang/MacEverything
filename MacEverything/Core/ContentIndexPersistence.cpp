@@ -132,7 +132,7 @@ bool ContentIndexWAL::open(const std::string& walPath) {
 
 bool ContentIndexWAL::appendAdd(uint32_t fileIndex, const std::string& fullPath,
                                  uint64_t contentHash, const std::vector<Trigram>& trigrams,
-                                 time_t lastModTime) {
+                                 time_t lastModTime, timespec lastChangeTime) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!file_ || failed_) return false;
 
@@ -167,9 +167,9 @@ bool ContentIndexWAL::appendAdd(uint32_t fileIndex, const std::string& fullPath,
         buf.append(reinterpret_cast<const char*>(trigrams.data()), sizeof(Trigram) * triCount);
     }
 
-    // V2: append lastModTime as int64_t
-    int64_t modTime64 = static_cast<int64_t>(lastModTime);
-    buf.append(reinterpret_cast<const char*>(&modTime64), sizeof(int64_t));
+    const int64_t timestamps[] = {static_cast<int64_t>(lastModTime),
+        static_cast<int64_t>(lastChangeTime.tv_sec), static_cast<int64_t>(lastChangeTime.tv_nsec)};
+    buf.append(reinterpret_cast<const char*>(timestamps), sizeof(timestamps));
 
     // Write entry + CRC32
     if (fwrite(buf.data(), 1, buf.size(), file_) != buf.size()) {
@@ -304,10 +304,11 @@ std::vector<ContentIndexWAL::Entry> ContentIndexWAL::readAll(const std::string& 
             entry.trigrams.resize(triCount);
             if (triCount > 0 && fread(entry.trigrams.data(), sizeof(Trigram), triCount, f) != triCount) break;
 
-            // V2: read lastModTime
-            int64_t modTime64;
-            if (fread(&modTime64, sizeof(int64_t), 1, f) != 1) break;
-            entry.lastModTime = static_cast<time_t>(modTime64);
+            int64_t timestamps[3];
+            if (fread(timestamps, sizeof(int64_t), 3, f) != 3 ||
+                timestamps[2] < 0 || timestamps[2] >= 1'000'000'000) break;
+            entry.lastModTime = static_cast<time_t>(timestamps[0]);
+            entry.lastChangeTime = {static_cast<time_t>(timestamps[1]), static_cast<long>(timestamps[2])};
         }
 
         // Read and verify CRC32
@@ -428,7 +429,7 @@ bool ContentIndexPersistence::load() {
                             uint32_t idx = resolveIndex_ ? resolveIndex_(entry.fullPath) : entry.fileIndex;
                             if (idx != UINT32_MAX) {
                                 index_->insertFileInfo(idx, entry.contentHash, std::move(entry.trigrams),
-                                                       entry.lastModTime, entry.fullPath);
+                                                       entry.lastModTime, entry.fullPath, entry.lastChangeTime);
                             }
                         }
                         break;
@@ -445,10 +446,26 @@ bool ContentIndexPersistence::load() {
         }
     }
 
+    ContentIndex configuration;
+    if (configuration.loadFromFile(basePath_ + ".config")) {
+        index_->setExtensions(configuration.getExtensions());
+        index_->setMaxFileSize(configuration.getMaxFileSize());
+    }
     return loaded || replayed;
 }
 
+bool ContentIndexPersistence::saveConfiguration() {
+    // Different persistence generations can overlap briefly during rebuild.
+    static std::mutex configurationMutex;
+    std::lock_guard<std::mutex> lock(configurationMutex);
+    ContentIndex configuration;
+    configuration.setExtensions(index_->getExtensions());
+    configuration.setMaxFileSize(index_->getMaxFileSize());
+    return configuration.saveToFile(basePath_ + ".config");
+}
+
 void ContentIndexPersistence::attachWAL() {
+    saveConfiguration();
     wal_ = std::make_shared<ContentIndexWAL>();
     auto segments = contentWalSegments(walPath_);
     std::string activePath = segments.empty() ? walPath_ : segments.back();
@@ -480,7 +497,8 @@ void ContentIndexPersistence::compact(bool force) {
         }
         if (force) {
             // Only skip if WAL file is truly empty (header-only, no stale entries)
-            if (wal_->currentSize() <= kWALHeaderSize && !pendingSegments && !forceRewrite) {
+            if (wal_->currentSize() <= kWALHeaderSize && !pendingSegments && !forceRewrite &&
+                std::filesystem::exists(basePath_)) {
                 LOG_INFO("ContentIndexPersistence", "Skipping compaction — WAL is empty");
                 return;
             }
@@ -592,12 +610,31 @@ void ContentIndexPersistence::scheduleCompaction() {
     dispatch_resume(compactionTimer_);
 }
 
+void ContentIndexPersistence::walAppendCurrentFile(uint32_t fileIndex, const std::string& fullPath) {
+    {
+        // Serialize the snapshot and append so overlapping workers cannot
+        // publish an older record after a newer one has been written.
+        std::lock_guard<std::mutex> lock(walMutex_);
+        if (!wal_) return;
+        ContentFileInfo info;
+        const bool written = index_->getFileInfo(fileIndex, info)
+            ? wal_->appendAdd(fileIndex, info.fullPath, info.contentHash, info.trigrams,
+                              info.cachedModTime(), info.lastChangeTime)
+            : wal_->appendRemove(fileIndex, fullPath);
+        if (!written) {
+            forceCompactionNeeded_.store(true, std::memory_order_release);
+            LOG_ERROR("ContentIndexPersistence", "Content WAL append failed; forcing base rewrite");
+        }
+    }
+    scheduleCompaction();
+}
+
 void ContentIndexPersistence::walAppendAdd(uint32_t fileIndex, const std::string& fullPath,
                                             uint64_t contentHash, const std::vector<Trigram>& trigrams,
-                                            time_t lastModTime) {
+                                            time_t lastModTime, timespec lastChangeTime) {
     {
         std::lock_guard<std::mutex> lock(walMutex_);
-        if (wal_ && !wal_->appendAdd(fileIndex, fullPath, contentHash, trigrams, lastModTime)) {
+        if (wal_ && !wal_->appendAdd(fileIndex, fullPath, contentHash, trigrams, lastModTime, lastChangeTime)) {
             forceCompactionNeeded_.store(true, std::memory_order_release);
             LOG_ERROR("ContentIndexPersistence", "Content WAL append failed; forcing base rewrite");
         }

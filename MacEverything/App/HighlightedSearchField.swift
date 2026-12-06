@@ -397,11 +397,16 @@ class HighlightedNSTextView: NSTextView {
             onF2?()
             return
         }
-        // Handle Tab key for ghost suggestion (skip during IME composition)
-        if event.keyCode == 48 && !hasMarkedText() { // Tab key
-            if let handler = onTabKey, handler() {
-                return // Tab was consumed by ghost suggestion
+        // The embedded NSTextView normally inserts a literal tab. In this
+        // single-line field Tab accepts a suggestion or moves focus.
+        if event.keyCode == 48 && !hasMarkedText() &&
+            event.modifierFlags.intersection([.command, .control, .option]).isEmpty {
+            if event.modifierFlags.contains(.shift) {
+                window?.selectPreviousKeyView(self)
+            } else if onTabKey?() != true {
+                window?.selectNextKeyView(self)
             }
+            return
         }
         if (event.keyCode == 36 || event.keyCode == 76) && !hasMarkedText() {
             onSubmit?()

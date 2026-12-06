@@ -13,11 +13,14 @@ struct ResultGridCell: View {
     let onSelect: (_ extending: Bool, _ toggling: Bool) -> Void
     var onDeleteItems: ((_ ids: [String]) -> Void)?
 
+    var contentSnippet: String? = nil
+    var contentHints: [HighlightHint] = []
     @ObservedObject private var settings = AppSettings.shared
     @ObservedObject private var iconCache = FileIconCache.shared
     @ObservedObject private var thumbnailService = ThumbnailService.shared
     @EnvironmentObject private var theme: ThemeManager
     @State private var isHovered = false
+    @ScaledMetric(relativeTo: .caption) private var snippetHeight: CGFloat = 32
 
     var body: some View {
         let iconSize = settings.gridIconSize
@@ -33,8 +36,14 @@ struct ResultGridCell: View {
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: .infinity)
                 .help(item.name)
+            if let contentSnippet, settings.showContentSnippets {
+                highlightMatches(in: contentSnippet, hints: contentHints, font: .caption, color: .secondary)
+                    .lineLimit(2)
+                    .frame(height: snippetHeight, alignment: .top)
+                    .help(contentSnippet)
+            }
         }
-        .frame(width: iconSize + 16, height: iconSize + 48)
+        .frame(width: iconSize + 16, height: iconSize + 48 + (contentSnippet != nil && settings.showContentSnippets ? snippetHeight + 6 : 0))
         .padding(4)
         .background(
             RoundedRectangle(cornerRadius: 8)

@@ -46,7 +46,9 @@ static std::string AppBundleVersion() {
                         filePath:(NSString *)filePath
                          snippet:(NSString *)snippet
                      matchOffset:(uint32_t)matchOffset
-                        fileType:(uint8_t)fileType {
+                        fileType:(uint8_t)fileType
+                            size:(uint64_t)size
+                         modTime:(time_t)modTime {
     self = [super init];
     if (self) {
         _fileName = [fileName copy];
@@ -54,6 +56,8 @@ static std::string AppBundleVersion() {
         _snippet = [snippet copy];
         _matchOffset = matchOffset;
         _fileType = fileType;
+        _size = size;
+        _modTime = modTime;
     }
     return self;
 }
@@ -79,6 +83,15 @@ static std::string AppBundleVersion() {
 @end
 
 @implementation MacSearchBridge
+
+static std::string applicationCachePath() {
+#ifdef DEBUG
+    if (const char* fixture = std::getenv("MACEVERYTHING_UI_TEST_DIRECTORY")) {
+        return std::string(fixture) + "/cache";
+    }
+#endif
+    return PathUtils::getDefaultCachePath();
+}
 
 + (instancetype)shared {
     static MacSearchBridge *instance = nil;
@@ -122,7 +135,7 @@ static std::string AppBundleVersion() {
         ServiceConfig config;
         config.appVersion = AppBundleVersion();
         config.scanRoot = "/";
-        config.cachePath = PathUtils::getDefaultCachePath();
+        config.cachePath = applicationCachePath();
         config.logPath = PathUtils::getDefaultLogPath();
         config.httpPort = 19860;
         _serviceEngine = std::make_shared<ServiceEngine>(config);
@@ -138,6 +151,7 @@ static std::string AppBundleVersion() {
                            excludedPaths:(NSArray<NSString *> *)excludedPaths
                         excludedPatterns:(NSArray<NSString *> *)excludedPatterns
                             contentRoots:(NSArray<NSString *> *)contentRoots
+                   contentRootsUseMainIndex:(BOOL)contentRootsUseMainIndex
                      contentExcludedPaths:(NSArray<NSString *> *)contentExcludedPaths
                            includeHidden:(BOOL)includeHidden
                            includeSystem:(BOOL)includeSystem
@@ -156,8 +170,9 @@ static std::string AppBundleVersion() {
     config.excludedPaths = NSStringArrayToVector(excludedPaths);
     config.excludedPatterns = NSStringArrayToVector(excludedPatterns);
     config.contentRoots = NSStringArrayToVector(contentRoots);
+    config.contentRootsUseMainIndex = contentRootsUseMainIndex;
     config.contentExcludedPaths = NSStringArrayToVector(contentExcludedPaths);
-    config.cachePath = PathUtils::getDefaultCachePath();
+    config.cachePath = applicationCachePath();
     config.logPath = PathUtils::getDefaultLogPath();
     config.httpPort = httpPort;
     config.httpAuthenticationEnabled = httpAuthenticationEnabled;

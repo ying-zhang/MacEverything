@@ -352,6 +352,7 @@ std::vector<uint32_t> SearchEngine::query(const std::string& keyword, uint32_t m
         std::vector<Match> merged;
         QueryCancelCtx cancel{genAtom.get(), myGen};
         queryDirList(parsedQuery, totalSize, cancel, merged);
+        std::erase_if(merged, [&](const Match& match) { return !filenameVisibleUnlocked(match.idx); });
 
         if (genAtom->load(std::memory_order_relaxed) != myGen) return {};
 

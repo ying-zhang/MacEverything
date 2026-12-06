@@ -46,17 +46,16 @@ struct SearchResultExportPopover: View {
         var columns: Set<SearchExportColumn> = [.name, .path]
         if viewModel.isContentSearch {
             columns.insert(.snippet)
-        } else {
-            if settings.showExtension { columns.insert(.ext) }
-            if settings.showSize { columns.insert(.size) }
-            if settings.showModifiedDate { columns.insert(.modified) }
         }
+        if settings.showExtension { columns.insert(.ext) }
+        if settings.showSize { columns.insert(.size) }
+        if settings.showModifiedDate { columns.insert(.modified) }
         _selectedColumns = State(initialValue: columns)
     }
 
     private var availableColumns: [SearchExportColumn] {
         viewModel.isContentSearch
-            ? [.name, .path, .snippet]
+            ? [.name, .path, .ext, .size, .modified, .snippet]
             : [.name, .path, .ext, .size, .modified]
     }
 
@@ -106,7 +105,7 @@ struct SearchResultExportPopover: View {
                         Text(L10n.tr("Export..."))
                     }
                 }
-                    .disabled(selectedColumns.isEmpty || isExporting)
+                    .disabled(selectedColumns.isEmpty || isExporting || !viewModel.canExportSearchResults)
                     .keyboardShortcut(.defaultAction)
             }
         }
@@ -115,11 +114,13 @@ struct SearchResultExportPopover: View {
     }
 
     private func exportResults() {
+        guard viewModel.canExportSearchResults else { return }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [format == .csv ? .commaSeparatedText : .plainText]
         panel.nameFieldStringValue = "MacEverything-results.\(format.rawValue)"
         guard panel.runModal() == .OK, let url = panel.url else { return }
 
+        guard viewModel.canExportSearchResults else { return }
         let orderedColumns = availableColumns.filter(selectedColumns.contains)
         let headers = orderedColumns.map(\.title)
         let exportFormat = format
@@ -163,7 +164,7 @@ struct SearchResultExportPopover: View {
             }
         } else {
             for item in contentItems {
-                lines.append(serialize(columns.map { value(for: $0, contentItem: item) }, format: format))
+                lines.append(serialize(columns.map { value(for: $0, contentItem: item, formatter: formatter) }, format: format))
             }
         }
         let prefix = format == .csv ? SearchExportSerializer.utf8BOM : ""
@@ -193,12 +194,15 @@ struct SearchResultExportPopover: View {
     }
 
     nonisolated private static func value(for column: SearchExportColumn,
-                                          contentItem item: ContentFileItem) -> String {
+                                          contentItem item: ContentFileItem,
+                                          formatter: ISO8601DateFormatter) -> String {
         switch column {
         case .name: return item.fileName
         case .path: return item.filePath
         case .snippet: return item.snippet
-        case .ext, .size, .modified: return ""
+        case .ext: return item.fileItem.fileExtension
+        case .size: return String(item.size)
+        case .modified: return formatter.string(from: Date(timeIntervalSince1970: TimeInterval(item.modTime)))
         }
     }
 }

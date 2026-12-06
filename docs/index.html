@@ -27,11 +27,11 @@
         <h1 id="hero-title">快速搜索<br>Mac 上的文件。</h1>
         <p class="hero-description">按文件名、路径或中文拼音首字母查找文件，结合类型、大小和日期筛选。支持本机与外接磁盘。</p>
         <div id="download" class="actions">
-          <a class="button primary" href="https://github.com/ying-zhang/MacEverything/releases/download/v1.11.15/MacEverything-arm64.dmg">下载 Apple Silicon 版 <span aria-hidden="true">↓</span></a>
-          <a class="button secondary" href="https://github.com/ying-zhang/MacEverything/releases/download/v1.11.15/MacEverything-x86_64.dmg">Intel 版 <span aria-hidden="true">↓</span></a>
+          <a class="button primary" href="https://github.com/ying-zhang/MacEverything/releases/download/v1.12.06/MacEverything-arm64.dmg">下载 Apple Silicon 版 <span aria-hidden="true">↓</span></a>
+          <a class="button secondary" href="https://github.com/ying-zhang/MacEverything/releases/download/v1.12.06/MacEverything-x86_64.dmg">Intel 版 <span aria-hidden="true">↓</span></a>
         </div>
-        <p class="download-meta">v1.11.15 <span>·</span> macOS 15 及以上 <span>·</span> 免费开源</p>
-        <div class="download-help"><a href="https://github.com/ying-zhang/MacEverything/releases/tag/v1.11.15">发布说明与校验信息 ↗</a><details class="install-note"><summary>首次安装</summary><p>打开 DMG，将 MacEverything 拖到“应用程序”。应用采用 ad-hoc 签名；若首次启动被 macOS 阻止，先尝试打开一次，再到“系统设置 → 隐私与安全性”选择“仍要打开”。</p></details></div>
+        <p class="download-meta">v1.12.06 <span>·</span> macOS 15 及以上 <span>·</span> 免费开源</p>
+        <div class="download-help"><a href="https://github.com/ying-zhang/MacEverything/releases/tag/v1.12.06">发布说明与校验信息 ↗</a><details class="install-note"><summary>首次安装</summary><p>打开 DMG，将 MacEverything 拖到“应用程序”。应用采用 ad-hoc 签名；若首次启动被 macOS 阻止，先尝试打开一次，再到“系统设置 → 隐私与安全性”选择“仍要打开”。</p></details></div>
       </div>
       <div class="hero-product">
         <div class="product-caption"><span>搜索界面</span><span class="shortcut"><kbd>⌥</kbd><kbd>Space</kbd> 随时唤出</span></div>
@@ -44,7 +44,8 @@
     </section>
 
     <section id="features" class="benefits" aria-label="主要功能">
-      <article><h2>文件名、路径与拼音</h2><p>多词组合查找，支持中文拼音首字母。默认 <kbd>⌥ Space</kbd> 唤出搜索，快捷键可自定。</p></article>
+          <article><h2>文件名、路径与拼音</h2><p>多词组合查找，支持中文拼音首字母。默认 <kbd>⌥ Space</kbd> 唤出搜索，快捷键可自定。</p></article>
+          <article><h2>搜索文本内容</h2><p>一键切换内容搜索，可同时匹配文件名；支持短词、类型和目录设置，SMB/NAS 索引按变化增量更新。</p></article>
       <article><h2>索引自动更新</h2><p>监听文件变化，维护本地索引。可设置索引目录、排除规则和隐藏文件选项。</p></article>
       <article><h2>预览与文件操作</h2><p>预览、打开、改名、访达定位与拖放。提供简体中文和英文界面。</p></article>
       <article><h2>脚本与 AI 集成</h2><p>通过本机 HTTP API 和 MCP 调用文件搜索。<a class="text-link" href="https://github.com/ying-zhang/MacEverything#ai-工具集成-mcp">集成说明 ↗</a></p></article>
@@ -140,8 +141,8 @@
         </dl><p class="syntax-note">例如 ext:pdf report 或 video: size:&gt;1gb。类型宏按扩展名识别，不检查文件内容。</p></article>
           <article id="syntax-content" class="syntax-card"><h3>文件内容</h3><dl>
           <div><dt><code>infile:TODO · content:TODO</code></dt><dd>搜索文件内容，两个前缀等价。</dd></div>
-          <div><dt><code>ext:cpp infile:TODO</code></dt><dd>在 C++ 文件内容中查找 TODO。</dd></div>
-        </dl><p class="syntax-note">先在应用的“内容设置”中启用内容索引，并设置文件类型和最大文件大小。仅搜索已纳入内容索引的文件。</p></article>
+          <div><dt>关键词</dt><dd>按字面匹配，忽略大小写。</dd></div>
+        </dl><p class="syntax-note">可点击搜索框旁的模式按钮切换内容搜索，也可使用前缀。设置中可选择是否同时匹配文件名、配置目录与类型；结果范围限于已建立内容索引的文件。</p></article>
         </div>
       </div>
       <details class="macro-reference"><summary>文件类型宏对应的完整扩展名</summary><dl>

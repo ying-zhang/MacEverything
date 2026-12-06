@@ -22,6 +22,7 @@ struct GeneralSettingsView: View {
     }
 
     @Environment(\.colorScheme) private var colorScheme
+    @ObservedObject private var service = SearchServiceModel.shared
     @ObservedObject private var settings = AppSettings.shared
     @ObservedObject private var theme = ThemeManager.shared
     @ObservedObject private var mcpIntegration = MCPIntegrationModel.shared
@@ -50,6 +51,10 @@ struct GeneralSettingsView: View {
     @State private var httpTokenMessage = ""
     @State private var httpTokenMessageIsError = false
     @State private var selectedTab: SettingsTab = .indexScope
+
+    init(showContent: Bool = false) {
+        _selectedTab = State(initialValue: showContent ? .content : .indexScope)
+    }
 
     var body: some View {
         TabView(selection: $selectedTab) {
@@ -155,6 +160,13 @@ struct GeneralSettingsView: View {
         } message: {
             Text(L10n.tr("This will reset theme, colors, font, font size, and row height to defaults."))
         }
+        .onReceive(NotificationCenter.default.publisher(for: .showContentSearchSettings)) { _ in
+            selectedTab = .content
+            refreshContentIndexInfo()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .searchServiceDidRefresh)) { _ in
+            refreshContentIndexInfo()
+        }
         .onAppear {
             refreshContentIndexInfo()
             selectActiveColorMode()
@@ -247,17 +259,44 @@ struct GeneralSettingsView: View {
         }
     }
 
+    private var contentFilenameMatchingOption: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Toggle(L10n.tr("Also match filenames in content search"), isOn: $settings.contentSearchIncludesFilenames)
+            Text(L10n.tr("Combines matches from indexed file contents and filenames. Each uses its configured search folders."))
+                .font(.caption)
+                .foregroundColor(.secondary)
+        }
+    }
+
     private var contentSection: some View {
         SettingsSection(title: L10n.tr("Search Text Content")) {
             Toggle(L10n.tr("Enable text content indexing"), isOn: $settings.contentIndexingEnabled)
+            Text(L10n.tr("Search indexes text in the configured file types and folders. Files outside this scope are not searched."))
+                .font(.caption)
+                .foregroundColor(.secondary)
+            Text(L10n.tr("Indexed Files: %d", Int(contentIndexedCount)))
+                .font(.subheadline)
+            if service.isContentIndexing {
+                Text(L10n.tr("Content index is building..."))
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
 
-            HStack {
-                Text(L10n.tr("Max File Size"))
-                Slider(value: $settings.contentMaxFileSizeMB, in: 0.1...100.0, step: 0.1)
-                Text(String(format: "%.1f MB", settings.contentMaxFileSizeMB))
-                    .frame(width: 72, alignment: .trailing)
+            contentFilenameMatchingOption
+
+            Picker(L10n.tr("Max File Size"), selection: $settings.contentMaxFileSizeMB) {
+                ForEach(AppSettings.contentFileSizeLimits, id: \.self) { size in
+                    Text(size < 1 ? "\(Int(size * 1024)) KB" : "\(Int(size)) MB").tag(size)
+                }
             }
             .disabled(!settings.contentIndexingEnabled)
+            Text(L10n.tr("Files larger than this limit are skipped entirely. 1 MB is recommended for everyday text files."))
+                .font(.caption)
+                .foregroundColor(.secondary)
+
+            Divider()
+            ContentSettingsView()
+                .disabled(!settings.contentIndexingEnabled)
 
             CompactPathListEditor(
                 title: L10n.tr("Text Content Index Folders"),
@@ -305,9 +344,6 @@ struct GeneralSettingsView: View {
                 }
             }
 
-            Text(L10n.tr("Extension filters are managed in Content Settings."))
-                .font(.caption)
-                .foregroundColor(.secondary)
         }
         .onChange(of: settings.contentIndexingEnabled) {
             SearchServiceModel.shared.applyRuntimeConfiguration()
@@ -429,6 +465,15 @@ struct GeneralSettingsView: View {
 
     private var searchSection: some View {
         SettingsSection(title: L10n.tr("Search Options")) {
+            Picker(L10n.tr("New Window Search Mode"), selection: $settings.defaultSearchMode) {
+                ForEach(DefaultSearchMode.allCases) { mode in
+                    Text(mode.title).tag(mode)
+                }
+            }
+            Text(L10n.tr("New tabs inherit the current tab’s search mode."))
+                .font(.caption)
+                .foregroundColor(.secondary)
+
             Picker(L10n.tr("Startup Results"), selection: $settings.startupDisplayMode) {
                 ForEach(StartupDisplayMode.allCases) { mode in
                     Text(mode.title).tag(mode)
@@ -480,6 +525,15 @@ struct GeneralSettingsView: View {
                 range: 100...100_000,
                 step: 100
             )
+
+            contentFilenameMatchingOption
+
+            Toggle(L10n.tr("Allow short content keywords"), isOn: $settings.allowShortContentQueries)
+            Text(L10n.tr("Press Return to search short keywords such as 1 or 12. Common keywords may take longer on network folders."))
+                .font(.caption)
+                .foregroundColor(.secondary)
+
+            Toggle(L10n.tr("Show matching content snippets"), isOn: $settings.showContentSnippets)
 
             BoundedIntegerControl(
                 title: L10n.tr("Maximum Content Results"),

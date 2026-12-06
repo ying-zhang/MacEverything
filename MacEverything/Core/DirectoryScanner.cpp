@@ -19,43 +19,6 @@ static constexpr size_t ATTR_BUF_SIZE = 1 * 1024 * 1024; // 1 MB per-thread buff
 
 namespace {
 
-bool pathContainsComponentPath(const std::string& path, const std::string& componentPath) {
-    if (componentPath.empty()) return false;
-    size_t pos = path.find(componentPath);
-    while (pos != std::string::npos) {
-        const bool startsAtComponent = pos == 0 || path[pos - 1] == '/';
-        const size_t end = pos + componentPath.size();
-        const bool endsAtComponent = end == path.size() || path[end] == '/';
-        if (startsAtComponent && endsAtComponent) {
-            return true;
-        }
-        pos = path.find(componentPath, pos + 1);
-    }
-    return false;
-}
-
-bool isSystemFilteredPath(const std::string& path) {
-    return path == "/System" ||
-           path.rfind("/System/", 0) == 0 ||
-           path == "/private/var" ||
-           path.rfind("/private/var/", 0) == 0 ||
-           pathContainsComponentPath(path, "Library/Caches") ||
-           pathContainsComponentPath(path, ".Spotlight-V100") ||
-           pathContainsComponentPath(path, ".fseventsd") ||
-           pathContainsComponentPath(path, ".Trashes");
-}
-
-std::vector<std::string> systemAllowedPathsForRoots(const std::vector<std::string>& rootPaths) {
-    std::vector<std::string> allowed;
-    allowed.reserve(rootPaths.size());
-    for (const auto& root : rootPaths) {
-        if (!root.empty() && root != "/" && isSystemFilteredPath(root)) {
-            allowed.push_back(root);
-        }
-    }
-    return allowed;
-}
-
 std::string normalizedRootPath(const std::string& path) {
     size_t len = path.size();
     while (len > 1 && path[len - 1] == '/') {
@@ -95,7 +58,7 @@ void DirectoryScanner::scan(const std::vector<std::string>& rootPaths, const Sca
     const auto roots = normalizedRootPaths(rootPaths);
     config_ = config;
     if (config_.systemAllowedPaths.empty()) {
-        config_.systemAllowedPaths = systemAllowedPathsForRoots(roots);
+        config_.systemAllowedPaths = PathUtils::systemAllowedPathsForRoots(roots);
     }
     done_.store(false, std::memory_order_relaxed);
     cancelled_.store(false, std::memory_order_relaxed);
@@ -115,6 +78,8 @@ void DirectoryScanner::scan(const std::vector<std::string>& rootPaths, const Sca
     stats_.otherCount.store(0, std::memory_order_relaxed);
     stats_.errorCount.store(0, std::memory_order_relaxed);
     rootFailureCount_.store(0, std::memory_order_relaxed);
+    unavailableOptionalRoots_.clear();
+    deferredVolumeRoots_.clear();
     deferredVolumeCount_.store(0, std::memory_order_relaxed);
     reachableRootCount_.store(0, std::memory_order_relaxed);
 
@@ -147,6 +112,7 @@ void DirectoryScanner::scan(const std::vector<std::string>& rootPaths, const Sca
 
     {
         std::lock_guard<std::mutex> lock(queueMutex_);
+        const auto optionalRoots = normalizedRootPaths(config_.optionalRoots);
         for (const auto& rootPath : roots) {
             struct stat rootStat;
             const int statError = stat(rootPath.c_str(), &rootStat) == 0 ? 0 : errno;
@@ -154,14 +120,20 @@ void DirectoryScanner::scan(const std::vector<std::string>& rootPaths, const Sca
                 ? *config_.volumeKinds
                 : PathUtils::volumeKindStore();
             if (statError != 0 || !S_ISDIR(rootStat.st_mode)) {
-                // Only a local external disk we have already classified may be
-                // skipped. An offline NAS, a symlink that still resolves, or an
-                // unknown /Volumes path must fail the scan so the old index is
-                // kept.
+                // Tracked unplugged disks and roots explicitly marked optional
+                // can be deferred. A missing required root makes the scan partial.
                 if (PathUtils::isUnpluggedRemovableVolume(volumeKinds, rootPath)) {
                     deferredVolumeCount_.fetch_add(1, std::memory_order_acq_rel);
+                    deferredVolumeRoots_.push_back(rootPath);
                     LOG_INFO("Scanner", "Skipping unplugged external volume until it is connected: "
                              << rootPath);
+                    continue;
+                }
+                const bool rootMissing = statError == ENOENT || statError == ENOTDIR || statError == 0;
+                if ((!config_.skipOnlyMissingOptionalRoots || rootMissing) &&
+                    std::find(optionalRoots.begin(), optionalRoots.end(), rootPath) != optionalRoots.end()) {
+                    unavailableOptionalRoots_.push_back(rootPath);
+                    LOG_INFO("Scanner", "Deferring unavailable content-only root: " << rootPath);
                     continue;
                 }
                 rootFailureCount_.fetch_add(1, std::memory_order_acq_rel);
@@ -305,7 +277,7 @@ void DirectoryScanner::scanDirectoryWithReaddir(const std::string& dirPath,
             stats_.fileCount.fetch_add(1, std::memory_order_relaxed);
             threadResults_[threadIndex].push_back({name, dirPath, 1,
                 static_cast<uint64_t>(st.st_size), st.st_mtime,
-                st.st_ino, static_cast<int32_t>(st.st_dev)});
+                st.st_ino, static_cast<int32_t>(st.st_dev), st.st_ctimespec});
         } else if (S_ISLNK(st.st_mode)) {
             stats_.symlinkCount.fetch_add(1, std::memory_order_relaxed);
             threadResults_[threadIndex].push_back({name, dirPath, 3, 0,
@@ -349,6 +321,7 @@ void DirectoryScanner::scanDirectory(const std::string& dirPath, dev_t rootDev,
                         | ATTR_CMN_OBJTYPE
                         | ATTR_CMN_MODTIME
                         | ATTR_CMN_FILEID;
+    if (config_.collectChangeTime) attrList.commonattr |= ATTR_CMN_CHGTIME;
     attrList.fileattr = ATTR_FILE_DATALENGTH;
 
     // Collect subdirectories locally, then batch-push to work queue
@@ -431,7 +404,13 @@ void DirectoryScanner::scanDirectory(const std::string& dirPath, dev_t rootDev,
                 field += sizeof(struct timespec);
             }
 
-            // 8. File ID (ATTR_CMN_FILEID = 0x02000000)
+            struct timespec changeTime = {};
+            if (returned.commonattr & ATTR_CMN_CHGTIME) {
+                memcpy(&changeTime, field, sizeof(changeTime));
+                field += sizeof(changeTime);
+            }
+
+            // File ID (ATTR_CMN_FILEID = 0x02000000)
             uint64_t fileid = 0;
             if (returned.commonattr & ATTR_CMN_FILEID) {
                 memcpy(&fileid, field, sizeof(uint64_t));
@@ -503,7 +482,9 @@ void DirectoryScanner::scanDirectory(const std::string& dirPath, dev_t rootDev,
                     continue;
                 }
                 stats_.fileCount.fetch_add(1, std::memory_order_relaxed);
-                threadResults_[threadIndex].push_back({name, dirPath, 1, static_cast<uint64_t>(datalength), modtime.tv_sec, fileid, static_cast<int32_t>(devid)});
+                threadResults_[threadIndex].push_back({name, dirPath, 1,
+                    static_cast<uint64_t>(datalength), modtime.tv_sec, fileid,
+                    static_cast<int32_t>(devid), changeTime});
             } else if (objtype == VLNK) {
                 if (shouldExclude(childPath, name, false)) {
                     entry = nextEntry;
@@ -547,12 +528,13 @@ bool DirectoryScanner::tryVisitDirectory(dev_t dev, uint64_t ino) {
 bool DirectoryScanner::shouldExclude(const std::string& fullPath,
                                      const std::string& name,
                                      bool isDirectory) const {
+    if (config_.pathAllowed && !config_.pathAllowed(fullPath)) return true;
     if (!config_.includeHidden && !name.empty() && name[0] == '.') {
         return true;
     }
 
     if (!config_.includeSystem &&
-        isSystemFilteredPath(fullPath) &&
+        PathUtils::isSystemFilteredPath(fullPath) &&
         !hasSystemAllowedPath(config_, fullPath)) {
         return true;
     }

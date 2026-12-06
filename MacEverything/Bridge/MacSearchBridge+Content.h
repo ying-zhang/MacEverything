@@ -5,10 +5,15 @@ NS_ASSUME_NONNULL_BEGIN
 /// Category exposing content-search methods on MacSearchBridge.
 @interface MacSearchBridge (Content)
 
-/// Search file contents for the given keyword. Returns content results with snippets.
-- (NSArray<MEContentResult *> *)queryContent:(NSString *)keyword
+/// Search contents, optionally including literal filename matches. Filename-only
+/// matches have empty snippets. Results are deduplicated by path, joint matches first, then contents, then filenames.
+/// Returns nil when no stable query could finish, including cancellation.
+- (nullable NSArray<MEContentResult *> *)queryContent:(NSString *)keyword
                                   maxResults:(uint32_t)maxResults
-                                  sessionId:(uint64_t)sessionId;
+                                  sessionId:(uint64_t)sessionId
+                                  fileFilter:(NSString *)fileFilter
+                                  pathFilter:(NSString *)pathFilter
+                            includeFilenames:(BOOL)includeFilenames;
 
 /// Set allowed file extensions for content indexing (lowercase, without dot).
 - (void)setContentExtensions:(NSArray<NSString *> *)extensions;
@@ -18,6 +23,8 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// Number of content-indexed files.
 - (uint32_t)contentIndexedFileCount;
+
+- (NSArray<NSString *> *)contentDefaultExtensions;
 
 /// Get current content indexing extensions.
 - (NSArray<NSString *> *)contentGetExtensions;

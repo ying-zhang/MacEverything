@@ -9,21 +9,23 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <cctype>
 #include <cstring>
 #include <atomic>
+#include <chrono>
 #include <thread>
 #include <string_view>
 #include <sys/sysctl.h>
 #include <unistd.h>
 #include <dispatch/dispatch.h>
-#include <CoreFoundation/CoreFoundation.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 
 // --- Magic and version for binary persistence ---
 static constexpr char CONTENT_MAGIC[4] = {'M', 'E', 'C', 'I'};
-static constexpr uint32_t CONTENT_FORMAT_VERSION = 4;
+static constexpr uint32_t CONTENT_FORMAT_VERSION = 5;
+static constexpr uint32_t LEGACY_CONTENT_FORMAT_VERSION = 4;
 static constexpr uint64_t kMinContentIndexLoadMemory = 512ULL * 1024 * 1024;
 static constexpr uint64_t kMaxContentIndexLoadMemory = 2ULL * 1024 * 1024 * 1024;
 static constexpr uint64_t kEstimatedFileInfoBytes = 256;
@@ -46,45 +48,61 @@ static uint64_t contentIndexLoadMemoryBudget() {
                       kMaxContentIndexLoadMemory);
 }
 
-static bool isAsciiText(std::string_view text) {
-    return std::all_of(text.begin(), text.end(), [](unsigned char c) { return c < 0x80; });
+// A file shorter than three folded bytes has no trigram. Store its entire
+// key with the byte count in the high byte so short queries can still find it.
+static Trigram shortContentKey(std::string_view text) {
+    Trigram key = static_cast<Trigram>(text.size()) << 24;
+    key |= static_cast<uint8_t>(text[0]);
+    if (text.size() == 2) key |= static_cast<Trigram>(static_cast<uint8_t>(text[1])) << 8;
+    return key;
 }
 
-static bool unicodeCaseInsensitiveFind(const std::string& text,
-                                       const std::string& keyword,
-                                       size_t& byteOffset,
-                                       bool& validUTF8) {
-    validUTF8 = true;
-    CFStringRef haystack = CFStringCreateWithBytes(
-        kCFAllocatorDefault, reinterpret_cast<const UInt8*>(text.data()),
-        static_cast<CFIndex>(text.size()), kCFStringEncodingUTF8, false);
-    CFStringRef needle = CFStringCreateWithBytes(
-        kCFAllocatorDefault, reinterpret_cast<const UInt8*>(keyword.data()),
-        static_cast<CFIndex>(keyword.size()), kCFStringEncodingUTF8, false);
-    if (!haystack || !needle) {
-        validUTF8 = false;
-        if (haystack) CFRelease(haystack);
-        if (needle) CFRelease(needle);
-        return false;
+static bool postingMatchesShortKey(Trigram posting, std::string_view key) {
+    if (posting >> 24) {
+        if (key.size() == 2) return posting == shortContentKey(key);
+        const auto byte = static_cast<uint8_t>(key[0]);
+        return (posting & 0xff) == byte ||
+            (posting >> 24 == 2 && ((posting >> 8) & 0xff) == byte);
     }
-    CFRange found = CFStringFind(haystack, needle,
-        kCFCompareCaseInsensitive | kCFCompareNonliteral);
-    CFRelease(needle);
-    if (found.location == kCFNotFound) {
-        CFRelease(haystack);
-        return false;
+    const auto a = static_cast<uint8_t>(key[0]);
+    if (key.size() == 1) {
+        return (posting >> 16) == a || ((posting >> 8) & 0xff) == a || (posting & 0xff) == a;
     }
-    CFIndex usedBytes = 0;
-    CFStringGetBytes(haystack, CFRangeMake(0, found.location),
-                     kCFStringEncodingUTF8, 0, false, nullptr, 0, &usedBytes);
-    CFRelease(haystack);
-    byteOffset = static_cast<size_t>(usedBytes);
-    return true;
+    const auto pair = (static_cast<uint32_t>(a) << 8) | static_cast<uint8_t>(key[1]);
+    return (posting >> 8) == pair || (posting & 0xffff) == pair;
+}
+
+static bool isUTF8Continuation(unsigned char byte) {
+    return (byte & 0xc0) == 0x80;
+}
+
+// Exclude a partial final code point before passing the window to Core Foundation.
+static size_t completeUTF8Prefix(std::string_view text) {
+    if (text.empty()) return 0;
+    size_t lead = text.size() - 1;
+    while (lead > 0 && isUTF8Continuation(text[lead])) --lead;
+    unsigned char byte = text[lead];
+    size_t width = 1;
+    if (byte >= 0xc2 && byte <= 0xdf) width = 2;
+    else if (byte >= 0xe0 && byte <= 0xef) width = 3;
+    else if (byte >= 0xf0 && byte <= 0xf4) width = 4;
+    return text.size() - lead < width ? lead : text.size();
+}
+
+const std::vector<std::string>& ContentIndex::defaultExtensions() {
+    static const std::vector<std::string> extensions = {
+        "txt", "md", "markdown", "rst", "csv", "tsv", "log", "tex",
+        "json", "jsonl", "yaml", "yml", "toml", "ini", "cfg", "conf", "xml",
+        "html", "htm", "css", "scss", "sql", "sh", "bash", "zsh", "fish",
+        "py", "rb", "js", "ts", "jsx", "tsx", "swift", "c", "h", "cpp", "hpp",
+        "cc", "m", "mm", "rs", "go", "java", "kt", "php", "lua",
+        "makefile", "dockerfile", "readme", "license"
+    };
+    return extensions;
 }
 
 ContentIndex::ContentIndex() {
-    // No default extensions — content indexing is opt-in.
-    // Users must configure extensions via Content Settings.
+    for (const auto& ext : defaultExtensions()) extensions_.insert(ext);
 }
 
 // --- Configuration ---
@@ -93,7 +111,10 @@ void ContentIndex::setExtensions(const std::vector<std::string>& exts) {
     std::unique_lock lock(mutex_);
     extensions_.clear();
     for (const auto& ext : exts) {
-        if (!ext.empty()) extensions_.insert(me::toLower(ext));
+        auto normalized = me::toLower(ext);
+        if (!normalized.empty() && normalized != noFileTypesToken) {
+            extensions_.insert(std::move(normalized));
+        }
     }
 }
 
@@ -130,52 +151,59 @@ bool ContentIndex::hasAllowedExtension(const std::string& filename) const {
 }
 
 bool ContentIndex::hasAllowedExtensionLocked(const std::string& filename) const {
-    // Find last dot
+    const std::string lowerName = me::toLower(filename);
+    // Exact filenames such as Makefile and Dockerfile are supported as well.
+    if (extensions_.count(lowerName) > 0) return true;
     size_t dotPos = filename.rfind('.');
-    if (dotPos == std::string::npos || dotPos == filename.size() - 1) {
-        // No extension — check if "makefile" etc. is in extensions
-        std::string lowerName = me::toLower(filename);
-        return extensions_.count(lowerName) > 0;
+    if (dotPos == 0 && extensions_.count(me::toLower(filename.substr(1))) > 0) return true;
+    if (dotPos == std::string::npos || dotPos == 0 || dotPos == filename.size() - 1) {
+        return extensions_.count(extensionlessToken) > 0;
     }
 
     std::string ext = me::toLower(filename.substr(dotPos + 1));
     return extensions_.count(ext) > 0;
 }
 
-std::string ContentIndex::readFileIfText(const std::string& path, uint64_t maxSize) {
-    // O_NOFOLLOW prevents symlink traversal.  The fstat check below rejects
-    // FIFOs, sockets, and devices before stdio can ever read from them, so a
-    // non-blocking flag is neither needed nor meaningful for regular files.
-    int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW);
-    if (fd < 0) return {};
+std::optional<std::string> ContentIndex::readFileIfText(
+    const std::string& path, uint64_t maxSize, timespec& changeTime) const {
+    // Avoid following a replaced symlink or blocking in open on a FIFO.
+    int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return std::nullopt;
     struct stat st{};
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    if (fstat(fd, &st) != 0) {
         close(fd);
-        return {};
+        return std::nullopt;
+    }
+    const auto fileSize = static_cast<uint64_t>(st.st_size);
+    if (!S_ISREG(st.st_mode) || fileSize == 0 || fileSize > maxSize) {
+        close(fd);
+        return std::string{};
     }
     FILE* f = fdopen(fd, "rb");
-    if (!f) { close(fd); return {}; }
-
-    uint64_t fileSize = static_cast<uint64_t>(st.st_size);
-    if (fileSize == 0 || fileSize > maxSize) {
-        fclose(f);
-        return {};
+    if (!f) {
+        close(fd);
+        return std::nullopt;
     }
 
     std::string content(static_cast<size_t>(fileSize), '\0');
-    size_t bytesRead = fread(content.data(), 1, content.size(), f);
+    const auto testReader = fileReaderForTests_.load();
+    const size_t bytesRead = testReader ? testReader(content.data(), content.size(), f)
+                                        : fread(content.data(), 1, content.size(), f);
+    struct stat after{};
+    const bool complete = bytesRead == content.size() && !ferror(f) &&
+        fstat(fd, &after) == 0 && after.st_size == st.st_size &&
+        (st.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec && st.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec) &&
+        (st.st_ctimespec.tv_sec == after.st_ctimespec.tv_sec && st.st_ctimespec.tv_nsec == after.st_ctimespec.tv_nsec);
     fclose(f);
-
-    if (bytesRead != content.size()) {
-        content.resize(bytesRead);
-    }
+    if (!complete) return std::nullopt;
 
     // Check for binary (NUL byte in first 8KB)
     size_t checkLen = std::min(bytesRead, size_t(8192));
     for (size_t i = 0; i < checkLen; i++) {
-        if (content[i] == '\0') return {};
+        if (content[i] == '\0') return std::string{};
     }
 
+    changeTime = st.st_ctimespec;
     return content;
 }
 
@@ -191,10 +219,13 @@ std::string ContentIndex::generateSnippet(const std::string& path,
                                            const std::string& keyword,
                                            uint32_t& outOffset,
                                            uint32_t contextChars,
-                                           uint64_t maxReadBytes) {
+                                           uint64_t maxReadBytes,
+                                           bool requireWholeFileWithinLimit,
+                                           const std::function<bool()>& shouldCancel) {
     outOffset = 0;
+    if (keyword.empty() || (shouldCancel && shouldCancel())) return {};
 
-    int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW);
+    int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return {};
     struct stat st{};
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
@@ -205,70 +236,55 @@ std::string ContentIndex::generateSnippet(const std::string& path,
     if (!f) { close(fd); return {}; }
 
     uint64_t fileSize = static_cast<uint64_t>(st.st_size);
-    if (fileSize == 0) { fclose(f); return {}; }
+    if (fileSize == 0 || (requireWholeFileWithinLimit && fileSize > maxReadBytes)) {
+        fclose(f);
+        return {};
+    }
 
-    // H5 fix: Read in 64KB chunks instead of 1MB at once.
-    // Most matches are in the first chunk, reducing average I/O by ~16x.
     static constexpr size_t kChunkSize = 64 * 1024;
-    size_t maxRead = std::min(fileSize, maxReadBytes);
-    size_t overlapSize = keyword.size() > 1 ? keyword.size() - 1 : 0;
-
-    const bool asciiKeyword = isAsciiText(keyword);
-    // Pre-compute lowercase keyword once for the ASCII fast path.
-    std::string lowerKey(keyword);
-    me::simdToLowerAscii(lowerKey.data(), lowerKey.size());
-
-    std::string chunk(kChunkSize, '\0');
-    std::string lowerChunk(kChunkSize, '\0');
+    const size_t maxRead = std::min(fileSize, maxReadBytes);
+    const auto searchKey = me::literalSearchKey(keyword);
+    // Keep room for canonical decompositions and case-fold equivalents that
+    // occupy more UTF-8 bytes in the file than in the search term.
+    const size_t matchWindow = 4 * std::max(keyword.size(),
+        me::normalizeNFD(searchKey).size());
+    const size_t overlapSize = matchWindow - 1;
+    const size_t windowSize = std::min(kChunkSize + std::min(overlapSize, maxRead), maxRead);
+    std::string chunk;
     size_t fileOffset = 0;    // absolute position in file of current chunk start
     size_t globalMatchPos = std::string::npos;
+    size_t matchLength = keyword.size();
     // Content around the match for snippet extraction
     std::string matchContent;
     size_t matchContentOffset = 0; // file offset where matchContent starts
 
     while (fileOffset < maxRead) {
-        size_t toRead = std::min(kChunkSize, maxRead - fileOffset);
+        if (shouldCancel && shouldCancel()) { fclose(f); return {}; }
+        size_t toRead = std::min(windowSize, maxRead - fileOffset);
         chunk.resize(toRead);
         size_t bytesRead = fread(chunk.data(), 1, toRead, f);
         if (bytesRead == 0) break;
         chunk.resize(bytesRead);
+        chunk.resize(completeUTF8Prefix(chunk));
 
-        size_t pos = std::string::npos;
-        if (asciiKeyword && isAsciiText(chunk)) {
-            lowerChunk.resize(bytesRead);
-            std::memcpy(lowerChunk.data(), chunk.data(), bytesRead);
-            me::simdToLowerAscii(lowerChunk.data(), bytesRead);
-            size_t found = me::simdFind(lowerChunk.data(), bytesRead,
-                                        lowerKey.data(), lowerKey.size());
-            if (found < bytesRead) pos = found;
-        } else {
-            bool validUTF8 = true;
-            unicodeCaseInsensitiveFind(chunk, keyword, pos, validUTF8);
-            if (!validUTF8 && asciiKeyword) {
-                lowerChunk.resize(bytesRead);
-                std::memcpy(lowerChunk.data(), chunk.data(), bytesRead);
-                me::simdToLowerAscii(lowerChunk.data(), bytesRead);
-                size_t found = me::simdFind(lowerChunk.data(), bytesRead,
-                                            lowerKey.data(), lowerKey.size());
-                if (found < bytesRead) pos = found;
-            }
-        }
-
-        if (pos != std::string::npos) {
+        if (const auto match = me::findCaseInsensitiveLiteral(chunk, keyword, searchKey)) {
+            const auto [pos, length] = *match;
+            matchLength = length;
             globalMatchPos = fileOffset + pos;
             matchContent = std::move(chunk);
             matchContentOffset = fileOffset;
             break;
         }
 
-        // Advance with overlap to catch keywords spanning chunk boundaries.
-        if (bytesRead < kChunkSize) break; // last chunk, no more data
-        // Guard against a keyword >= chunk size: overlapSize == bytesRead makes
-        // advance == 0 and the loop would spin forever re-reading the first chunk.
-        size_t advance = (overlapSize >= bytesRead) ? bytesRead
-                                                    : (bytesRead - overlapSize);
+        if (bytesRead < toRead || fileOffset + bytesRead >= maxRead) break;
+        // Keep sufficient overlap for a boundary-spanning match and start
+        // the next window at the beginning of a code point.
+        size_t advance = chunk.size() > overlapSize ? chunk.size() - overlapSize : 0;
+        while (advance > 0 && advance < chunk.size() &&
+               isUTF8Continuation(chunk[advance])) --advance;
+        if (advance == 0) advance = bytesRead;
         fileOffset += advance;
-        fseek(f, static_cast<long>(fileOffset), SEEK_SET);
+        if (fseek(f, static_cast<long>(fileOffset), SEEK_SET) != 0) break;
     }
 
     fclose(f);
@@ -280,7 +296,9 @@ std::string ContentIndex::generateSnippet(const std::string& path,
     // Extract context around the match (positions relative to matchContent)
     size_t localPos = globalMatchPos - matchContentOffset;
     size_t start = (localPos > contextChars) ? localPos - contextChars : 0;
-    size_t end = std::min(localPos + keyword.size() + contextChars, matchContent.size());
+    size_t end = std::min(localPos + matchLength + contextChars, matchContent.size());
+    while (start > 0 && isUTF8Continuation(matchContent[start])) --start;
+    while (end < matchContent.size() && isUTF8Continuation(matchContent[end])) ++end;
 
     // Adjust start to a line boundary or word boundary if possible
     if (start > 0) {
@@ -321,7 +339,8 @@ std::string ContentIndex::generateSnippet(const std::string& path,
 // --- Indexing ---
 
 ContentIndexUpdate ContentIndex::indexFile(uint32_t fileIndex, const std::string& fullPath,
-                                           time_t modTime) {
+                                           time_t modTime, const timespec* observedChangeTime,
+                                           bool forceRead) {
     const uint64_t startGeneration = mappingGeneration_.load(std::memory_order_acquire);
     if ((startGeneration & 1U) != 0) return ContentIndexUpdate::Unchanged;
 
@@ -345,10 +364,14 @@ ContentIndexUpdate ContentIndex::indexFile(uint32_t fileIndex, const std::string
     }
 
     // Early exit: if modTime unchanged, skip expensive I/O
-    if (modTime > 0) {
+    if (!forceRead && modTime > 0) {
         std::shared_lock lock(mutex_);
         auto it = fileInfos_.find(fileIndex);
-        if (it != fileInfos_.end() && it->second.lastModTime == modTime) {
+        if (it != fileInfos_.end() && !it->second.needsRead && it->second.lastModTime == modTime &&
+            (!observedChangeTime ||
+             (observedChangeTime->tv_sec == 0 && observedChangeTime->tv_nsec == 0) ||
+             (it->second.lastChangeTime.tv_sec == observedChangeTime->tv_sec &&
+              it->second.lastChangeTime.tv_nsec == observedChangeTime->tv_nsec))) {
             return ContentIndexUpdate::Unchanged;
         }
     }
@@ -361,48 +384,30 @@ ContentIndexUpdate ContentIndex::indexFile(uint32_t fileIndex, const std::string
     }
 
     // Single-pass read: open file once, read content, check for binary
-    std::string content = readFileIfText(fullPath, maxSize);
-    if (content.empty()) {
+    timespec changeTime{};
+    auto read = readFileIfText(fullPath, maxSize, changeTime);
+    if (!read || read->empty()) {
         std::unique_lock lock(mutex_);
         if (mappingGeneration_.load(std::memory_order_acquire) != startGeneration) {
             return ContentIndexUpdate::Unchanged;
         }
-        if (fileInfos_.find(fileIndex) == fileInfos_.end()) {
-            return ContentIndexUpdate::Unchanged;
+        const auto it = fileInfos_.find(fileIndex);
+        if (it == fileInfos_.end()) return ContentIndexUpdate::Unchanged;
+        if (!read) {
+            if (it->second.needsRead) return ContentIndexUpdate::Unchanged;
+            it->second.needsRead = true;
+            return ContentIndexUpdate::Upserted;
         }
         removeFileInternal(fileIndex);
         return ContentIndexUpdate::Removed;
     }
 
+    const auto& content = *read;
     uint64_t hash = hashContent(content);
-    auto trigrams = extractTrigrams(me::normalizeNFC(me::toLower(content)));
+    const auto searchKey = me::literalSearchKey(content);
+    auto trigrams = extractTrigrams(searchKey);
+    if (!searchKey.empty() && searchKey.size() < 3) trigrams.push_back(shortContentKey(searchKey));
 
-    // Check if already indexed with same hash
-    {
-        std::shared_lock lock(mutex_);
-        auto it = fileInfos_.find(fileIndex);
-        if (it != fileInfos_.end() && it->second.contentHash == hash) {
-            // Content unchanged — update lastModTime so future runs can skip I/O
-            if ((modTime > 0 && it->second.lastModTime != modTime) ||
-                it->second.fullPath != fullPath) {
-                lock.unlock();
-                std::unique_lock wlock(mutex_);
-                if (mappingGeneration_.load(std::memory_order_acquire) != startGeneration) {
-                    return ContentIndexUpdate::Unchanged;
-                }
-                auto wit = fileInfos_.find(fileIndex);
-                if (wit != fileInfos_.end() && wit->second.contentHash == hash) {
-                    wit->second.lastModTime = modTime;
-                    wit->second.fullPath = fullPath;
-                    return ContentIndexUpdate::Upserted;
-                }
-                return ContentIndexUpdate::Unchanged;
-            }
-            return ContentIndexUpdate::Unchanged;
-        }
-    }
-
-    // Update index (exclusive lock)
     std::unique_lock lock(mutex_);
     if (mappingGeneration_.load(std::memory_order_acquire) != startGeneration) {
         return ContentIndexUpdate::Unchanged;
@@ -411,6 +416,21 @@ ContentIndexUpdate ContentIndex::indexFile(uint32_t fileIndex, const std::string
     // Remove old entry if exists
     auto oldIt = fileInfos_.find(fileIndex);
     if (oldIt != fileInfos_.end()) {
+        auto& previous = oldIt->second;
+        if (previous.contentHash == hash) {
+            const bool recovered = previous.needsRead;
+            previous.needsRead = false;
+            const bool changeTimeChanged = previous.lastChangeTime.tv_sec != changeTime.tv_sec ||
+                previous.lastChangeTime.tv_nsec != changeTime.tv_nsec;
+            previous.lastChangeTime = changeTime;
+            if (recovered || changeTimeChanged || (modTime > 0 && previous.lastModTime != modTime) ||
+                previous.fullPath != fullPath) {
+                previous.lastModTime = modTime;
+                previous.fullPath = fullPath;
+                return ContentIndexUpdate::Upserted;
+            }
+            return ContentIndexUpdate::Unchanged;
+        }
         // Remove from inverted index
         for (Trigram tri : oldIt->second.trigrams) {
             auto& postingList = invertedIndex_[tri];
@@ -439,6 +459,7 @@ ContentIndexUpdate ContentIndex::indexFile(uint32_t fileIndex, const std::string
     info.contentHash = hash;
     info.trigrams = std::move(trigrams);
     info.lastModTime = modTime;
+    info.lastChangeTime = changeTime;
     fileInfos_[fileIndex] = std::move(info);
 
     return ContentIndexUpdate::Upserted;
@@ -500,18 +521,43 @@ void ContentIndex::remapFileIndices(const std::unordered_map<uint32_t, uint32_t>
 
 void ContentIndex::beginFileIndexRemap() {
     remapMutex_.lock();
-    mappingGeneration_.fetch_add(1, std::memory_order_acq_rel);
+    markFileIndexRemapStarted();
 }
 
 bool ContentIndex::tryBeginFileIndexRemap() {
     if (!remapMutex_.try_lock()) return false;
-    mappingGeneration_.fetch_add(1, std::memory_order_acq_rel);
+    markFileIndexRemapStarted();
     return true;
 }
 
 void ContentIndex::endFileIndexRemap() {
-    mappingGeneration_.fetch_add(1, std::memory_order_release);
+    markFileIndexRemapFinished();
     remapMutex_.unlock();
+}
+
+void ContentIndex::markFileIndexRemapStarted() {
+    mappingGeneration_.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void ContentIndex::markFileIndexRemapFinished() {
+    mappingGeneration_.fetch_add(1, std::memory_order_release);
+}
+
+std::optional<uint64_t> ContentIndex::waitForStableMapping(
+    const std::function<bool()>& shouldCancel) {
+    using namespace std::chrono;
+    const auto deadline = steady_clock::now() + milliseconds(100);
+    const uint64_t generation = mappingGeneration();
+    if ((generation & 1U) == 0) return generation;
+
+    // Release the lease before verifying files so slow reads cannot block
+    // index mutations. The caller checks the returned generation afterward.
+    std::shared_lock lock(remapMutex_, std::defer_lock);
+    do {
+        if (shouldCancel && shouldCancel()) return std::nullopt;
+        if (lock.try_lock_for(milliseconds(10))) return mappingGeneration();
+    } while (steady_clock::now() < deadline);
+    return std::nullopt;
 }
 
 uint32_t ContentIndex::pruneStaleEntries(const std::unordered_set<uint32_t>& validFileIndices) {
@@ -564,7 +610,7 @@ std::vector<uint32_t> ContentIndex::getIndexedFileIndices() const {
 
 void ContentIndex::insertFileInfo(uint32_t fileIndex, uint64_t contentHash,
                                   std::vector<Trigram>&& trigrams, time_t lastModTime,
-                                  std::string fullPath) {
+                                  std::string fullPath, timespec lastChangeTime) {
     std::unique_lock lock(mutex_);
 
     // Remove old if exists
@@ -584,6 +630,8 @@ void ContentIndex::insertFileInfo(uint32_t fileIndex, uint64_t contentHash,
     info.contentHash = contentHash;
     info.trigrams = std::move(trigrams);
     info.lastModTime = lastModTime;
+    info.needsRead = lastModTime == 0;
+    info.lastChangeTime = lastChangeTime;
     fileInfos_[fileIndex] = std::move(info);
 }
 
@@ -595,18 +643,28 @@ bool ContentIndex::getFileInfo(uint32_t fileIndex, ContentFileInfo& info) const 
     return true;
 }
 
+std::string ContentIndex::indexedFilePath(uint32_t fileIndex) const {
+    std::shared_lock lock(mutex_);
+    const auto it = fileInfos_.find(fileIndex);
+    return it == fileInfos_.end() ? std::string{} : it->second.fullPath;
+}
+
 // --- Querying ---
 
 std::vector<ContentMatch> ContentIndex::query(const std::string& keyword,
                                               uint32_t maxResults,
                                               const PathResolver& resolvePath,
-                                              const std::function<bool()>& shouldCancel) const {
+                                              const std::function<bool()>& shouldCancel,
+                                              const std::function<bool(uint32_t)>& preferCandidate) const {
     if (keyword.empty()) return {};
 
-    std::string lowerKey = me::normalizeNFC(me::toLower(keyword));
+    const std::string lowerKey = me::literalSearchKey(keyword);
+    if (lowerKey.empty()) return {};
 
     std::shared_lock lock(mutex_);
     const uint64_t maxVerificationBytes = maxFileSize_;
+    const uint64_t generation = mappingGeneration();
+    if (generation & 1U) return {};
 
     std::vector<uint32_t> candidates;
 
@@ -654,42 +712,48 @@ std::vector<ContentMatch> ContentIndex::query(const std::string& keyword,
             candidates.swap(temp);
         }
     } else {
-        // C-4 fix: Short keyword (<3 chars) cannot generate trigrams.
-        // Returning all indexed files is prohibitively expensive (100k+ files).
-        // Consistent with SearchEngine::query() which also requires min 2 chars.
-        return {};
+        // A short key in a file of three or more bytes must occur inside at
+        // least one trigram. Union those postings and the shorter file keys.
+        std::unordered_set<uint32_t> uniqueCandidates;
+        for (const auto& [posting, files] : invertedIndex_) {
+            if (shouldCancel && shouldCancel()) return {};
+            if (!postingMatchesShortKey(posting, lowerKey)) continue;
+            for (size_t i = 0; i < files.size(); ++i) {
+                if ((i & 1023) == 0 && shouldCancel && shouldCancel()) return {};
+                uniqueCandidates.insert(files[i]);
+            }
+        }
+        candidates.assign(uniqueCandidates.begin(), uniqueCandidates.end());
+        std::sort(candidates.begin(), candidates.end());
     }
 
-    // Snapshot paths before releasing the index lock. fileIndex belongs to the
-    // SearchEngine's compactable SoA and must not be resolved there after this
-    // lock is released: a concurrent compaction can remap it. ContentFileInfo's
-    // path is the stable identity used by persistence and survives remapping.
-    struct VerificationCandidate {
-        uint32_t fileIndex;
-        std::string fullPath;
-    };
-    std::vector<VerificationCandidate> verificationCandidates;
-    verificationCandidates.reserve(candidates.size());
-    for (uint32_t fileIndex : candidates) {
-        auto info = fileInfos_.find(fileIndex);
-        if (info == fileInfos_.end()) continue;
-        verificationCandidates.push_back({fileIndex, info->second.fullPath});
-    }
-
-    // Release shared lock before doing file I/O for verification.
     lock.unlock();
+    if (preferCandidate) {
+        std::stable_partition(candidates.begin(), candidates.end(), [&](uint32_t fileIndex) {
+            return (!shouldCancel || !shouldCancel()) && preferCandidate(fileIndex);
+        });
+    }
 
     std::vector<ContentMatch> results;
-    constexpr size_t kVerificationBatchSize = 32;
-    results.reserve(std::min<size_t>(verificationCandidates.size(),
-        maxResults == 0 ? verificationCandidates.size() : maxResults));
+    const size_t kVerificationBatchSize = lowerKey.size() < 3 ? 4 : 32;
+    if (maxResults > 0) results.reserve(std::min<size_t>(candidates.size(), maxResults));
 
-    for (size_t base = 0; base < verificationCandidates.size(); base += kVerificationBatchSize) {
+    for (size_t base = 0; base < candidates.size(); base += kVerificationBatchSize) {
         if (shouldCancel && shouldCancel()) break;
         if (maxResults > 0 && results.size() >= maxResults) break;
 
-        const size_t count = std::min(kVerificationBatchSize,
-                                      verificationCandidates.size() - base);
+        const size_t count = std::min(kVerificationBatchSize, candidates.size() - base);
+        // Copy only the batch being verified. Recheck the mapping generation
+        // before using file IDs captured under the earlier index lock.
+        std::vector<std::optional<std::string>> paths(count);
+        {
+            std::shared_lock batchLock(mutex_);
+            if (mappingGeneration() != generation) return {};
+            for (size_t i = 0; i < count; ++i) {
+                auto info = fileInfos_.find(candidates[base + i]);
+                if (info != fileInfos_.end()) paths[i] = info->second.fullPath;
+            }
+        }
         struct VerificationBatch {
             explicit VerificationBatch(size_t size) : matches(size), valid(size, 0) {}
             std::vector<ContentMatch> matches;
@@ -698,15 +762,15 @@ std::vector<ContentMatch> ContentIndex::query(const std::string& keyword,
         auto batch = std::make_shared<VerificationBatch>(count);
         auto verifyCandidate = [&](size_t i) {
             if (shouldCancel && shouldCancel()) return;
-            const auto& candidate = verificationCandidates[base + i];
-            const uint32_t fileIdx = candidate.fileIndex;
-            std::string fullPath = candidate.fullPath;
+            if (!paths[i]) return;
+            const uint32_t fileIdx = candidates[base + i];
+            auto& fullPath = *paths[i];
             if (!resolvePath || !resolvePath(fileIdx, fullPath)) return;
             if (fullPath.empty()) return;
 
             uint32_t offset = 0;
             std::string snippet = generateSnippet(
-                fullPath, keyword, offset, 80, maxVerificationBytes);
+                fullPath, keyword, offset, 80, maxVerificationBytes, true, shouldCancel);
             if (snippet.empty()) return;
 
             batch->matches[i].fileIndex = fileIdx;
@@ -727,6 +791,7 @@ std::vector<ContentMatch> ContentIndex::query(const std::string& keyword,
         }
     }
 
+    if ((shouldCancel && shouldCancel()) || mappingGeneration() != generation) return {};
     return results;
 }
 
@@ -765,12 +830,18 @@ bool ContentIndex::saveToFile(const std::string& path) const {
     safeWrite(&version, sizeof(uint32_t), 1);
 
     safeWrite(&maxFileSize_, sizeof(uint64_t), 1);
-    uint32_t extensionCount = static_cast<uint32_t>(extensions_.size());
+    // Keep a legacy zero-entry list distinct from a deliberately empty policy.
+    uint32_t extensionCount = extensions_.empty() ? 1 : static_cast<uint32_t>(extensions_.size());
     safeWrite(&extensionCount, sizeof(uint32_t), 1);
-    for (const auto& ext : extensions_) {
+    auto writeExtension = [&](std::string_view ext) {
         uint32_t length = static_cast<uint32_t>(ext.size());
         safeWrite(&length, sizeof(uint32_t), 1);
         if (length > 0) safeWrite(ext.data(), 1, length);
+    };
+    if (extensions_.empty()) {
+        writeExtension(noFileTypesToken);
+    } else {
+        for (const auto& ext : extensions_) writeExtension(ext);
     }
 
     // File count
@@ -790,9 +861,10 @@ bool ContentIndex::saveToFile(const std::string& path) const {
         if (triCount > 0) {
             safeWrite(info.trigrams.data(), sizeof(Trigram), triCount);
         }
-        // V2: write lastModTime as int64_t for cross-platform consistency
-        int64_t modTime = static_cast<int64_t>(info.lastModTime);
-        safeWrite(&modTime, sizeof(int64_t), 1);
+        const int64_t timestamps[] = {static_cast<int64_t>(info.cachedModTime()),
+            static_cast<int64_t>(info.lastChangeTime.tv_sec),
+            static_cast<int64_t>(info.lastChangeTime.tv_nsec)};
+        safeWrite(timestamps, sizeof(int64_t), 3);
     }
 
     if (ok && (fflush(f) != 0 || fsync(fileno(f)) != 0)) ok = false;
@@ -822,7 +894,8 @@ bool ContentIndex::loadFromFile(const std::string& path, const IndexResolver& re
     }
 
     uint32_t version;
-    if (!readU32(f, version) || version != CONTENT_FORMAT_VERSION) {
+    if (!readU32(f, version) ||
+        (version != CONTENT_FORMAT_VERSION && version != LEGACY_CONTENT_FORMAT_VERSION)) {
         fclose(f);
         return false;
     }
@@ -859,6 +932,10 @@ bool ContentIndex::loadFromFile(const std::string& path, const IndexResolver& re
         return false;
     }
 
+    // The v4 settings header is still usable. Its lowercase postings cannot
+    // answer folded or short queries reliably and are rebuilt from the files.
+    if (version == LEGACY_CONTENT_FORMAT_VERSION) fileCount = 0;
+
     long entriesStart = ftell(f);
     if (entriesStart < 0 || fseek(f, 0, SEEK_END) != 0) {
         fclose(f);
@@ -869,7 +946,8 @@ bool ContentIndex::loadFromFile(const std::string& path, const IndexResolver& re
         fclose(f);
         return false;
     }
-    constexpr uint64_t kMinimumEntryBytes = 4 + 4 + 8 + 4 + 8;
+    constexpr uint64_t kTimestampBytes = 3 * sizeof(int64_t);
+    constexpr uint64_t kMinimumEntryBytes = 4 + 4 + 8 + 4 + kTimestampBytes;
     constexpr uint32_t kMaxReasonableCount = 10'000'000;
     uint64_t remainingBytes = static_cast<uint64_t>(fileEnd - entriesStart);
     if (fileCount > kMaxReasonableCount ||
@@ -912,9 +990,9 @@ bool ContentIndex::loadFromFile(const std::string& path, const IndexResolver& re
         estimatedMemory += entryMemory;
         const uint64_t trigramBytes = static_cast<uint64_t>(triCount) * sizeof(Trigram);
         long current = ftell(f);
-        if (current < 0 || current > fileEnd || trigramBytes + sizeof(int64_t) >
+        if (current < 0 || current > fileEnd || trigramBytes + kTimestampBytes >
                 static_cast<uint64_t>(fileEnd - current) ||
-            fseek(f, static_cast<long>(trigramBytes + sizeof(int64_t)), SEEK_CUR) != 0) {
+            fseek(f, static_cast<long>(trigramBytes + kTimestampBytes), SEEK_CUR) != 0) {
             fclose(f);
             return false;
         }
@@ -961,22 +1039,20 @@ bool ContentIndex::loadFromFile(const std::string& path, const IndexResolver& re
             return false;
         }
 
-        // V3 retains the V2 modification time field.
-        time_t lastModTime = 0;
-        {
-            int64_t modTime64;
-            if (fread(&modTime64, sizeof(int64_t), 1, f) != 1) {
-                fclose(f);
-                return false;
-            }
-            lastModTime = static_cast<time_t>(modTime64);
+        int64_t timestamps[3];
+        if (fread(timestamps, sizeof(int64_t), 3, f) != 3 ||
+            timestamps[2] < 0 || timestamps[2] >= 1'000'000'000) {
+            fclose(f);
+            return false;
         }
 
         ContentFileInfo info;
         info.fullPath = fullPath;
         info.contentHash = contentHash;
         info.trigrams = std::move(trigrams);
-        info.lastModTime = lastModTime;
+        info.lastModTime = static_cast<time_t>(timestamps[0]);
+        info.needsRead = info.lastModTime == 0;
+        info.lastChangeTime = {static_cast<time_t>(timestamps[1]), static_cast<long>(timestamps[2])};
         uint32_t resolvedIndex = fileIndex;
         if (resolveIndex) {
             resolvedIndex = resolveIndex(fullPath);
@@ -999,6 +1075,12 @@ bool ContentIndex::loadFromFile(const std::string& path, const IndexResolver& re
     std::unique_lock lock(mutex_);
     invertedIndex_ = std::move(newInvertedIndex);
     fileInfos_ = std::move(newFileInfos);
+    // Migrate the old opt-in default: an empty persisted list made content
+    // search silently index nothing even after users enabled it and chose roots.
+    if (loadedExtensions.empty()) {
+        for (const auto& ext : defaultExtensions()) loadedExtensions.insert(ext);
+    }
+    loadedExtensions.erase(noFileTypesToken);
     extensions_ = std::move(loadedExtensions);
     maxFileSize_ = loadedMaxFileSize;
 

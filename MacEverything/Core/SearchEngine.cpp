@@ -7,6 +7,8 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <unordered_set>
+#include "PathUtils.h"
 
 std::string SearchEngine::makeFullPath(std::string_view path, std::string_view name) {
     if (path.empty() || path.back() == '/') {
@@ -653,22 +655,27 @@ uint32_t SearchEngine::removeByPathPrefix(const std::string& pathPrefix) {
 
 std::vector<uint32_t> SearchEngine::prefixRecordCandidatesUnlocked(
         const std::string& lowerPrefix) const {
+    auto canonicalPrefix = me::normalizeNFC(lowerPrefix);
+    while (canonicalPrefix.size() > 1 && canonicalPrefix.back() == '/') canonicalPrefix.pop_back();
     auto fullScan = [&] {
         std::vector<uint32_t> result;
         for (uint32_t idx = 0; idx < types_.size(); ++idx) {
             if (types_[idx] == 0) continue;
             std::string fullPath = makeFullPath(
                 lowerPathStr(pathPool_, pathIndices_[idx]), namePool_.view(idx));
-            if (fullPath.size() >= lowerPrefix.size() &&
-                fullPath.compare(0, lowerPrefix.size(), lowerPrefix) == 0 &&
-                (fullPath.size() == lowerPrefix.size() ||
-                 fullPath[lowerPrefix.size()] == '/')) {
+            fullPath = me::normalizeNFC(fullPath);
+            if (fullPath.size() >= canonicalPrefix.size() &&
+                fullPath.compare(0, canonicalPrefix.size(), canonicalPrefix) == 0 &&
+                (canonicalPrefix == "/" || fullPath.size() == canonicalPrefix.size() ||
+                 fullPath[canonicalPrefix.size()] == '/')) {
                 result.push_back(idx);
             }
         }
         return result;
     };
 
+    const bool nonAscii = std::any_of(lowerPrefix.begin(), lowerPrefix.end(),
+        [](unsigned char c) { return c >= 128; });
     if (!options_.enablePathTrigramIndex || lowerPrefix.size() < 3 ||
         pathTrigramIndex_.empty() ||
         phase2Pending_.load(std::memory_order_acquire) ||
@@ -676,8 +683,36 @@ std::vector<uint32_t> SearchEngine::prefixRecordCandidatesUnlocked(
         return fullScan();
     }
 
+    if (nonAscii) {
+        // Inspect unique parent paths, not every file. Unlike probing just NFC
+        // and NFD trigrams this also handles mixed normalization in one path.
+        std::vector<uint32_t> result;
+        const auto slash = canonicalPrefix.rfind('/');
+        const auto parent = slash == 0 ? std::string("/") : canonicalPrefix.substr(0, slash);
+        for (uint32_t pi = 0; pi < pathPool_.entryCount(); ++pi) {
+            if (pi >= pathIdxToRecords_.size() || pathIdxToRecords_[pi].empty()) continue;
+            const auto directory = me::normalizeNFC(lowerPathStr(pathPool_, pi));
+            const bool inside = directory.size() >= canonicalPrefix.size() &&
+                directory.compare(0, canonicalPrefix.size(), canonicalPrefix) == 0 &&
+                (directory.size() == canonicalPrefix.size() || directory[canonicalPrefix.size()] == '/');
+            const auto& records = pathIdxToRecords_[pi];
+            if (inside) {
+                for (uint32_t idx : records) if (types_[idx] != 0) result.push_back(idx);
+            } else if (directory == parent) {
+                // The subtree root itself is stored under its parent directory.
+                for (uint32_t idx : records) {
+                    if (types_[idx] == 0) continue;
+                    const auto path = me::normalizeNFC(makeFullPath(directory, namePool_.view(idx)));
+                    if (path == canonicalPrefix) result.push_back(idx);
+                }
+            }
+        }
+        return result;
+    }
+
     bool allFound = false;
     auto pathCandidates = intersectPostingLists(pathTrigramIndex_, lowerPrefix, allFound);
+    if (!allFound) return fullScan();
     std::vector<uint32_t> result;
     if (allFound) {
         for (uint32_t pathIdx : pathCandidates) {
@@ -825,6 +860,98 @@ uint32_t SearchEngine::batchRescanPrefix(const std::string& pathPrefix,
     return removed;
 }
 
+std::vector<uint32_t> SearchEngine::reconcileSubtree(
+    const std::string& pathPrefix, std::vector<FileRecord>&& freshRecords,
+    const std::vector<std::string>& unavailableRoots,
+    std::vector<uint32_t>* changedRegularFiles, const std::function<void()>& beforeInvalidation) {
+    std::unique_lock lock(mutex_);
+    std::string lowerPrefix = me::toLower(pathPrefix);
+    while (lowerPrefix.size() > 1 && lowerPrefix.back() == '/') lowerPrefix.pop_back();
+    auto canonicalKey = [](const std::string& path) { return me::normalizeNFC(me::toLower(path)); };
+    std::vector<std::string> unavailableKeys;
+    unavailableKeys.reserve(unavailableRoots.size());
+    for (const auto& root : unavailableRoots) unavailableKeys.push_back(canonicalKey(root));
+    std::unordered_set<std::string> freshPaths;
+    freshPaths.reserve(freshRecords.size());
+    for (const auto& record : freshRecords) {
+        freshPaths.insert(canonicalKey(makeFullPath(record.path, record.name)));
+    }
+    std::unordered_map<std::string, uint32_t> existing;
+    std::vector<uint32_t> invalidated;
+    auto invalidate = [&](uint32_t index) {
+        if (invalidated.empty() && beforeInvalidation) beforeInvalidation();
+        invalidated.push_back(index);
+    };
+    for (uint32_t idx : prefixRecordCandidatesUnlocked(lowerPrefix)) {
+        const std::string fullPath = makeFullPath(pathPool_.str(pathIndices_[idx]), origNamePool_.str(idx));
+        const auto key = canonicalKey(fullPath);
+        if (freshPaths.count(key)) {
+            existing.emplace(key, idx);
+            continue;
+        }
+        if (std::any_of(unavailableKeys.begin(), unavailableKeys.end(), [&](const auto& root) {
+                return PathUtils::pathContainsOrEquals(root, key);
+            })) continue;
+        invalidate(idx);
+        removeByPathUnlocked(fullPath);
+    }
+    for (auto& record : freshRecords) {
+        const std::string fullPath = makeFullPath(record.path, record.name);
+        uint32_t idx = findIndexForLowerPathUnlocked(me::toLower(fullPath));
+        if (idx == UINT32_MAX) {
+            const auto found = existing.find(canonicalKey(fullPath));
+            if (found != existing.end()) idx = found->second;
+        }
+        if (idx != UINT32_MAX) {
+            const auto previousPath = makeFullPath(pathPool_.str(pathIndices_[idx]), origNamePool_.str(idx));
+            if (types_[idx] == record.type && sizes_[idx] == record.size &&
+                modTimes_[idx] == record.modTime && inodes_[idx] == record.inode &&
+                devIds_[idx] == record.devId &&
+                me::normalizeNFC(origNamePool_.str(idx)) == me::normalizeNFC(record.name) &&
+                me::normalizeNFC(pathPool_.str(pathIndices_[idx])) == me::normalizeNFC(record.path)) {
+                continue;
+            }
+            if (changedRegularFiles && updateRegularFileMetadataUnlocked(idx, fullPath, record)) {
+                changedRegularFiles->push_back(idx);
+                continue;
+            }
+            invalidate(idx);
+            // The exact path index deliberately preserves the original encoding.
+            // Remove that spelling before adding an updated canonical equivalent.
+            if (me::toLower(previousPath) != me::toLower(fullPath)) removeByPathUnlocked(previousPath);
+        }
+        updateByPathUnlocked(fullPath, std::move(record));
+    }
+    return invalidated;
+}
+
+bool SearchEngine::updateRegularFileMetadataUnlocked(uint32_t index, const std::string& path,
+                                                     const FileRecord& updated) {
+    if (index == UINT32_MAX || types_[index] != 1 || updated.type != 1 ||
+        origNamePool_.view(index) != updated.name ||
+        pathPool_.view(pathIndices_[index]) != updated.path) {
+        return false;
+    }
+
+    if (sizes_[index] == updated.size && modTimes_[index] == updated.modTime &&
+        inodes_[index] == updated.inode && devIds_[index] == updated.devId) {
+        return true;
+    }
+    appendWALUnlocked(WALOp::Update, path, updated);
+    const auto previousModTime = modTimes_[index];
+    sizes_[index] = updated.size;
+    modTimes_[index] = updated.modTime;
+    inodes_[index] = updated.inode;
+    devIds_[index] = updated.devId;
+    if (previousModTime != updated.modTime) {
+        removeFromRecentCache(index, static_cast<time_t>(previousModTime));
+        addToRecentCache(index, updated.modTime);
+    }
+    markPageDirty(index);
+    noteIndexMutationUnlocked();
+    return true;
+}
+
 void SearchEngine::updateByPathUnlocked(const std::string& fullPath, FileRecord&& updated) {
     appendWALUnlocked(WALOp::Update, fullPath, updated);
 
@@ -905,6 +1032,11 @@ void SearchEngine::batchMutate(std::vector<MutationOp>&& ops) {
             if (op.type == MutationOp::REMOVE) {
                 removeByPathUnlocked(op.path);
             } else {
+                if (op.retainRegularFileId &&
+                    updateRegularFileMetadataUnlocked(
+                        findIndexForLowerPathUnlocked(me::toLower(op.path)), op.path, op.record)) {
+                    continue;
+                }
                 updateByPathUnlocked(op.path, std::move(op.record));
             }
         }
@@ -1171,6 +1303,7 @@ std::unordered_map<uint32_t, uint32_t> SearchEngine::compactRecords() {
             }
         }
 
+        if (!filenameRoots_.empty()) rebuildRecentCache();
         liveCount_.store(cdLiveCount, std::memory_order_relaxed);
         compactionGen_.fetch_add(1, std::memory_order_relaxed);
         noteIndexMutationUnlocked();
@@ -1210,6 +1343,55 @@ void SearchEngine::detachWAL() {
     wal_.reset();
 }
 
+void SearchEngine::setFilenameScope(std::vector<std::string> roots,
+                                    std::vector<std::string> excludedPaths,
+                                    bool includeSystem,
+                                    std::vector<std::string> systemAllowedPaths) {
+    std::unique_lock lock(mutex_);
+    if (filenameRoots_ == roots && filenameExcludedPaths_ == excludedPaths &&
+        filenameIncludesSystem_ == includeSystem &&
+        filenameSystemAllowedPaths_ == systemAllowedPaths) return;
+    filenameRoots_ = std::move(roots);
+    filenameExcludedPaths_ = std::move(excludedPaths);
+    filenameIncludesSystem_ = includeSystem;
+    filenameSystemAllowedPaths_ = std::move(systemAllowedPaths);
+    rebuildRecentCache();
+    noteIndexMutationUnlocked(); // invalidate query narrowing after scope changes
+}
+
+bool SearchEngine::filenameVisibleUnlocked(uint32_t index) const {
+    if (filenameRoots_.empty()) return true;
+    const auto parent = pathPool_.view(pathIndices_[index]);
+    const auto name = origNamePool_.view(index);
+    // Compare against the virtual full path without allocating per candidate.
+    auto contains = [&](std::string_view root) {
+        while (root.size() > 1 && root.back() == '/') root.remove_suffix(1);
+        if (root == "/") return !parent.empty() && parent.front() == '/';
+        if (parent.size() >= root.size()) {
+            return parent.substr(0, root.size()) == root &&
+                (parent.size() == root.size() || parent[root.size()] == '/');
+        }
+        const bool slash = parent.empty() || parent.back() != '/';
+        const size_t fullLength = parent.size() + (slash ? 1 : 0) + name.size();
+        if (root.size() > fullLength || root.substr(0, parent.size()) != parent) return false;
+        size_t offset = parent.size();
+        if (slash && root[offset++] != '/') return false;
+        auto tail = root.substr(offset);
+        return name.substr(0, tail.size()) == tail &&
+            (root.size() == fullLength || name[tail.size()] == '/');
+    };
+    if (std::none_of(filenameRoots_.begin(), filenameRoots_.end(), contains) ||
+        std::any_of(filenameExcludedPaths_.begin(), filenameExcludedPaths_.end(), contains)) return false;
+    if (filenameIncludesSystem_) return true;
+    const bool systemPath = PathUtils::isSystemFilteredPath(parent) ||
+        (parent == "/" && name == "System") ||
+        (parent == "/private" && name == "var") ||
+        (parent.ends_with("/Library") && name == "Caches") ||
+        name == ".Spotlight-V100" || name == ".fseventsd" || name == ".Trashes";
+    return !systemPath || std::any_of(filenameSystemAllowedPaths_.begin(),
+                                      filenameSystemAllowedPaths_.end(), contains);
+}
+
 std::vector<uint32_t> SearchEngine::recentIndices(uint32_t count) const {
     std::shared_lock lock(mutex_);
     std::vector<uint32_t> result;
@@ -1218,7 +1400,7 @@ std::vector<uint32_t> SearchEngine::recentIndices(uint32_t count) const {
         if (result.size() >= count) {
             break;
         }
-        if (entry.index >= types_.size() || types_[entry.index] == 0) {
+        if (entry.index >= types_.size() || types_[entry.index] == 0 || !filenameVisibleUnlocked(entry.index)) {
             continue;
         }
         result.push_back(entry.index);
@@ -1250,10 +1432,19 @@ SearchEngine::buildRecentCacheFromData(const std::vector<uint8_t>& types,
 }
 
 void SearchEngine::rebuildRecentCache() {
-    recentCache_ = buildRecentCacheFromData(types_, modTimes_, kRecentCacheSize);
+    if (filenameRoots_.empty()) {
+        recentCache_ = buildRecentCacheFromData(types_, modTimes_, kRecentCacheSize);
+    } else {
+        auto visibleTypes = types_;
+        for (uint32_t i = 0; i < visibleTypes.size(); ++i) {
+            if (visibleTypes[i] && !filenameVisibleUnlocked(i)) visibleTypes[i] = 0;
+        }
+        recentCache_ = buildRecentCacheFromData(visibleTypes, modTimes_, kRecentCacheSize);
+    }
 }
 
 void SearchEngine::addToRecentCache(uint32_t idx, time_t modTime) {
+    if (!filenameVisibleUnlocked(idx)) return;
     recentCache_.insert({modTime, idx});
     if (recentCache_.size() > kRecentCacheSize) {
         recentCache_.erase(std::prev(recentCache_.end()));

@@ -1,5 +1,6 @@
 #pragma once
 #include <string>
+#include <string_view>
 #include <cstring>
 #include <cstdlib>
 #include <cerrno>
@@ -38,6 +39,43 @@ inline bool pathContainsOrEquals(const std::string& parent,
     return child.size() > parentLen &&
            child.compare(0, parentLen, parent) == 0 &&
            child[parentLen] == '/';
+}
+
+inline bool pathContainsComponentPath(std::string_view path, std::string_view componentPath) {
+    if (componentPath.empty()) return false;
+    size_t pos = path.find(componentPath);
+    while (pos != std::string::npos) {
+        const bool startsAtComponent = pos == 0 || path[pos - 1] == '/';
+        const size_t end = pos + componentPath.size();
+        const bool endsAtComponent = end == path.size() || path[end] == '/';
+        if (startsAtComponent && endsAtComponent) {
+            return true;
+        }
+        pos = path.find(componentPath, pos + 1);
+    }
+    return false;
+}
+
+inline bool isSystemFilteredPath(std::string_view path) {
+    return path == "/System" ||
+           path.rfind("/System/", 0) == 0 ||
+           path == "/private/var" ||
+           path.rfind("/private/var/", 0) == 0 ||
+           pathContainsComponentPath(path, "Library/Caches") ||
+           pathContainsComponentPath(path, ".Spotlight-V100") ||
+           pathContainsComponentPath(path, ".fseventsd") ||
+           pathContainsComponentPath(path, ".Trashes");
+}
+
+inline std::vector<std::string> systemAllowedPathsForRoots(const std::vector<std::string>& roots) {
+    std::vector<std::string> allowed;
+    allowed.reserve(roots.size());
+    for (const auto& root : roots) {
+        if (!root.empty() && root != "/" && isSystemFilteredPath(root)) {
+            allowed.push_back(root);
+        }
+    }
+    return allowed;
 }
 
 /// How a `/Volumes/<name>` root behaved the last time it was mounted.

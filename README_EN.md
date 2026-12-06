@@ -4,7 +4,7 @@
 
 <h1 align="center">MacEverything</h1>
 
-<p align="center">Latest release: 1.11.15 · Forked from <a href="https://github.com/joshua-wu/MacEverything">joshua-wu/MacEverything</a></p>
+<p align="center">Latest release: 1.12.06 · Forked from <a href="https://github.com/joshua-wu/MacEverything">joshua-wu/MacEverything</a></p>
 
 <p align="center">
   <b>Instant file search for macOS</b> — find any file among millions in milliseconds.<br/>
@@ -71,7 +71,7 @@ Full AST parser supporting 15+ filters, boolean operators, glob wildcards, and r
 | `regex:^test_.*\.py$` | Regular expression search |
 | `type:folder node_modules` | Search directories only |
 | `~/Documents/*.pdf` | Tilde expansion + glob |
-| `infile:TODO ext:cpp` | Search "TODO" inside C++ files |
+| `infile:TODO` | Search indexed file contents for "TODO" |
 
 #### Filename and Path Fragment Matching
 
@@ -108,7 +108,11 @@ Regex uses RE2. Put other conditions before `regex:`, which consumes all remaini
 
 ### Full-Text Content Search
 
-Type `infile:keyword` to search file contents — results include highlighted context snippets around the keyword. Powered by a Trigram index for speed, only re-indexing changed files. Configure indexed file types and max file size in Content Settings.
+In release 1.12.06, switch to content search beside the search field or enter `infile:keyword` or `content:keyword` to search indexed file contents. Keywords are matched literally, ignoring case, and results include highlighted context snippets. Content search also matches filenames by default, with results matching both ranked first.
+
+Click the icon beside the search field or press `⌘⌥F` to switch modes. You can change this combination in Shortcut Settings. Enter a keyword directly in content mode and use the filter controls to restrict file types. Configure folders, file types, and maximum file size in Settings → Search Text Content. Choose the initial mode for new windows in Search & Results. Content search also matches filenames by default. Use the Include filenames checkbox beside the search field, or change the same option in Search Text Content or Search & Results; all three stay in sync. Results are deduplicated by path, using the configured filename and content search folders respectively. Matches in both appear first, followed by content matches, then filename matches. The selected sort order applies within each group. Both search modes use alternating row backgrounds in list view.
+
+The desktop app allows short content keywords such as `1` and `12` by default. Press Return to run a short content search. You can disable short keywords in Search & Results. The HTTP API, CLI, and MCP always accept short keywords. Short queries use the index to identify candidates, then verify them against the files. Common keywords can still take longer on NAS folders.
 
 ### Real-Time Sync, Always Up to Date
 
@@ -198,11 +202,11 @@ Make sure `~/.local/bin` is in `PATH`, or invoke `/Applications/MacEverything.ap
 
 #### Release Status and Downloads
 
-**Current release:** 1.11.15, available for Apple Silicon and Intel Macs.
+**Current release:** 1.12.06, available for Apple Silicon and Intel Macs.
 
-Download the appropriate DMG from the [v1.11.15 GitHub Release](https://github.com/ying-zhang/MacEverything/releases/tag/v1.11.15):
+Download the appropriate DMG from the [v1.12.06 GitHub Release](https://github.com/ying-zhang/MacEverything/releases/tag/v1.12.06):
 
-1. Choose [MacEverything-arm64.dmg](https://github.com/ying-zhang/MacEverything/releases/download/v1.11.15/MacEverything-arm64.dmg) for Apple Silicon or [MacEverything-x86_64.dmg](https://github.com/ying-zhang/MacEverything/releases/download/v1.11.15/MacEverything-x86_64.dmg) for Intel
+1. Choose [MacEverything-arm64.dmg](https://github.com/ying-zhang/MacEverything/releases/download/v1.12.06/MacEverything-arm64.dmg) for Apple Silicon or [MacEverything-x86_64.dmg](https://github.com/ying-zhang/MacEverything/releases/download/v1.12.06/MacEverything-x86_64.dmg) for Intel
 2. Drag `MacEverything.app` to Applications
 3. On first launch choose **Quick Start** (selected folders only) or **Full Disk Search** (requires Full Disk Access)
 4. Wait for initial scan (~14 seconds)

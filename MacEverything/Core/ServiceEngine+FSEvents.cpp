@@ -44,7 +44,7 @@ void ServiceEngine::applyFSEvents(
     const auto roots = effectiveScanRoots();
     std::vector<SearchEngine::MutationOp> ops;
     std::vector<std::string> contentRemovals;
-    std::vector<std::string> contentUpserts;
+    std::vector<std::pair<std::string, timespec>> contentUpserts;
     ops.reserve(events.size());
     contentRemovals.reserve(events.size());
     contentUpserts.reserve(events.size());
@@ -87,15 +87,35 @@ void ServiceEngine::applyFSEvents(
         record.modTime = st.st_mtime;
         record.inode = st.st_ino;
         record.devId = static_cast<int32_t>(st.st_dev);
-        ops.push_back({SearchEngine::MutationOp::UPDATE, path, std::move(record)});
-        if (type == 1 && cfg.contentIndexingEnabled && isPathAllowedByConfig(path, true)) {
-            contentUpserts.push_back(path);
+        const bool updateContent = type == 1 && cfg.contentIndexingEnabled &&
+            isPathAllowedByConfig(path, true);
+        bool retainRegularFileId = false;
+        if (updateContent) {
+            contentUpserts.emplace_back(path, st.st_ctimespec);
+            const uint32_t index = engine->indexForPath(path);
+            if (index != UINT32_MAX) {
+                const auto before = engine->getRecord(index);
+                retainRegularFileId = before.type == 1 && before.name == fileName && before.path == dirPath;
+            }
         }
+        if (cfg.contentIndexingEnabled && !retainRegularFileId) contentRemovals.push_back(path);
+        ops.push_back({SearchEngine::MutationOp::UPDATE, path, std::move(record), retainRegularFileId});
     }
 
-    for (const auto& path : contentRemovals) updateContentForPath(path, true, engine);
-    engine->batchMutate(std::move(ops));
-    for (const auto& path : contentUpserts) updateContentForPath(path, false, engine);
+    {
+        // Drain content workers that can still hold the old record numbers.
+        auto index = safeContentIndex();
+        auto mappingLease = index ? index->acquireFileIndexRemapLease()
+                                  : std::unique_lock<std::shared_timed_mutex>();
+        const bool remapping = index && !contentRemovals.empty();
+        if (remapping) index->markFileIndexRemapStarted();
+        for (const auto& path : contentRemovals) updateContentForPath(path, true, engine);
+        engine->batchMutate(std::move(ops));
+        if (remapping) index->markFileIndexRemapFinished();
+    }
+    for (const auto& [path, changeTime] : contentUpserts) {
+        updateContentForPath(path, false, engine, &changeTime, /*forceRead=*/true);
+    }
 }
 
 // ═══════════════════════════════════════════════════════
@@ -260,6 +280,9 @@ void ServiceEngine::applyDeferredVolumeWork(bool requireStartup) {
         } else {
             rescanSubtreeNow(std::move(item.path), std::move(item.rescanCompletion));
         }
+    }
+    if (contentScopePrunePending_.load(std::memory_order_acquire)) {
+        enqueueMutation(^{ this->pruneOutOfScopeRecords(); });
     }
     deferredDrainCount_.fetch_add(1, std::memory_order_acq_rel);
 }
@@ -873,7 +896,17 @@ void ServiceEngine::rescanSubtreeNow(const std::string& dir,
                 roots.push_back(root);
             }
         }
-        scanner->scan(roots, this->scanConfigForRoots(roots));
+        auto scanConfig = this->scanConfigWithOptionalContentRoots(roots);
+        // An absent nested content root must not block the parent scan.
+        // The requested root is required, and stat errors other than absence
+        // must not be treated as evidence that a nested root was deleted.
+        const auto requestedRoot = PathUtils::trimTrailingSlash(dirCopy);
+        std::erase_if(scanConfig.optionalRoots, [&](const std::string& root) {
+            return PathUtils::trimTrailingSlash(root) == requestedRoot;
+        });
+        scanConfig.skipOnlyMissingOptionalRoots = true;
+        scanConfig.collectChangeTime = this->safeConfig().contentIndexingEnabled;
+        scanner->scan(roots, scanConfig);
         this->unregisterScanner(scanner);
         if (scanner->deferredVolumeCount() > 0 && scanner->reachableRootCount() == 0) {
             LOG_INFO("ServiceEngine", "Subtree scan skipped; volume is not connected: " << dirCopy);
@@ -885,6 +918,14 @@ void ServiceEngine::rescanSubtreeNow(const std::string& dir,
             LOG_ERROR("ServiceEngine", "Subtree scan incomplete; preserving indexed subtree "
                       << dirCopy << " (" << stats.errorCount.load(std::memory_order_relaxed)
                       << " errors)");
+            notifyCompletion();
+            return;
+        }
+        auto unavailableRoots = scanner->unavailableOptionalRoots();
+        const auto& deferredVolumes = scanner->deferredVolumeRoots();
+        unavailableRoots.insert(unavailableRoots.end(), deferredVolumes.begin(), deferredVolumes.end());
+        // A deferred primary root has no authoritative subtree snapshot.
+        if (std::find(unavailableRoots.begin(), unavailableRoots.end(), requestedRoot) != unavailableRoots.end()) {
             notifyCompletion();
             return;
         }
@@ -906,9 +947,8 @@ void ServiceEngine::rescanSubtreeNow(const std::string& dir,
                 action = RescanAction::Defer;
             } else if (auto engine = this->safeEngine()) {
                 // DirectoryScanner emits children, not its root. Prefix
-                // replacement also removes the exact root record, so restore
-                // that record when it was part of the published index. Keep
-                // batchRescanPrefix's replacement contract unchanged.
+                // reconciliation also removes missing records, so include the
+                // root when it was part of the published index.
                 const auto rootIndex = engine->indexForPath(dirCopy);
                 if (rootIndex != UINT32_MAX) {
                     struct stat st {};
@@ -924,43 +964,61 @@ void ServiceEngine::rescanSubtreeNow(const std::string& dir,
                     record.type = pathEndsWithApp(dirCopy) ? 5 : 2;
                     freshRecords.push_back(std::move(record));
                 }
-                std::vector<std::string> contentPaths;
+                std::vector<std::pair<std::string, timespec>> contentPaths;
                 contentPaths.reserve(freshRecords.size());
                 for (const auto& record : freshRecords) {
                     if (record.type != 1) continue;
                     auto fullPath = SearchEngine::makeFullPath(record.path, record.name);
                     if (this->isPathAllowedByConfig(fullPath, true)) {
-                        contentPaths.push_back(std::move(fullPath));
+                        contentPaths.emplace_back(std::move(fullPath), record.changeTime);
                     }
                 }
 
                 auto ci = this->safeContentIndex();
                 auto cp = this->safeContentPersistence();
+                // Keep postings for regular files that still occupy the same
+                // path. The verified read decides when to replace them.
+                std::vector<uint32_t> changedRegularFiles;
+                auto mappingLease = ci ? ci->acquireFileIndexRemapLease()
+                                       : std::unique_lock<std::shared_timed_mutex>();
+                bool remapping = false;
+                auto markRemapping = [&] {
+                    if (!ci || remapping) return;
+                    ci->markFileIndexRemapStarted();
+                    remapping = true;
+                };
+                auto invalidated = engine->reconcileSubtree(dirCopy, std::move(freshRecords),
+                    unavailableRoots, ci ? &changedRegularFiles : nullptr, markRemapping);
+                std::unordered_set<std::string> forceReads;
+                forceReads.reserve(changedRegularFiles.size());
+                engine->forEachRecordWithPath(changedRegularFiles,
+                    [&](uint32_t, const FileRecord& record, const std::string& path) {
+                        forceReads.insert(SearchEngine::makeFullPath(path, record.name));
+                    });
+                uint32_t total = engine->recordCount();
+                uint32_t live = engine->liveRecordCount();
+                const bool compact = total > live && (total - live) > total * 3 / 10;
                 if (ci) {
-                    auto mappingLease = ci->acquireFileIndexMappingLease();
-                    auto oldEntries = ci->removeByPathPrefix(dirCopy);
-                    if (cp) {
-                        for (const auto& [oldIndex, info] : oldEntries) {
-                            cp->walAppendRemove(oldIndex, info.fullPath);
-                        }
+                    for (uint32_t oldIndex : invalidated) {
+                        ContentFileInfo info;
+                        if (!ci->getFileInfo(oldIndex, info)) continue;
+                        ci->removeFile(oldIndex);
+                        if (cp) cp->walAppendRemove(oldIndex, info.fullPath);
                     }
                 }
-
-                uint32_t removed = engine->batchRescanPrefix(dirCopy, std::move(freshRecords));
-
-                uint32_t total = engine->recordCount();
-                uint32_t live  = engine->liveRecordCount();
-                LOG_INFO("ServiceEngine", "rescanSubtree(" << dirCopy << "): removed="
-                         << removed << " total=" << total << " live=" << live);
-                if (total > live && (total - live) > total * 3 / 10) {
-                    if (ci) ci->beginFileIndexRemap();
+                if (compact) {
+                    markRemapping();
                     auto remap = engine->compactRecords();
                     if (!remap.empty() && ci) ci->remapFileIndices(remap);
-                    if (ci) ci->endFileIndexRemap();
                 }
+                if (remapping) ci->markFileIndexRemapFinished();
+                if (mappingLease.owns_lock()) mappingLease.unlock();
+                LOG_INFO("ServiceEngine", "rescanSubtree(" << dirCopy << "): changed/removed="
+                         << invalidated.size() << " total=" << engine->recordCount()
+                         << " live=" << engine->liveRecordCount());
 
-                for (const auto& path : contentPaths) {
-                    this->updateContentForPath(path, false, engine);
+                for (const auto& [path, changeTime] : contentPaths) {
+                    this->updateContentForPath(path, false, engine, &changeTime, forceReads.contains(path));
                 }
                 this->noteIndexedIdentityForCompletedRescan(dirCopy);
                 applied = true;
@@ -1081,7 +1139,7 @@ void ServiceEngine::removeSubtreeNow(const std::string& pathPrefix,
             } else if (auto engine = this->safeEngine()) {
                 auto ci = this->safeContentIndex();
                 auto mappingLease = ci ? ci->acquireFileIndexMappingLease()
-                                       : std::shared_lock<std::shared_mutex>();
+                                       : std::shared_lock<std::shared_timed_mutex>();
                 std::vector<uint32_t> removedIndices;
                 removed = engine->removeByPathPrefixCollectingIndices(prefixCopy, &removedIndices);
                 if (this->safeConfig().contentIndexingEnabled && ci) {

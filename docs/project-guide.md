@@ -27,7 +27,7 @@ MacEverything 是 macOS 平台上的超快文件搜索工具，灵感来自 Wind
 - 搜索延迟 < 100ms
 - FSEvents 实时监控，文件变更 < 1 秒感知
 - 支持文件名搜索、路径搜索、glob 模式、正则匹配
-- 支持文件内容全文搜索（`infile:` 前缀）
+- 搜索框左侧按钮或 `⌘⌥F` 可切换文件名和内容搜索。也可用 `infile:` 或 `content:` 临时搜索文件内容。手动模式下按回车提交。
 
 **技术栈**：C++20 核心引擎 + Objective-C++ 桥接层 + SwiftUI 界面层
 
@@ -499,8 +499,9 @@ App 启动
 ├── index.pages          # 旧分页数据，仅用于兼容读取/迁移
 ├── index.ptable         # 旧分页页表，仅用于兼容读取/迁移
 ├── index.bin            # 更早的索引格式，仅用于兼容读取/迁移
-├── content_index.bin    # 内容索引（magic "MECI" v2）
-├── content_index.wal    # 内容 WAL（magic "CWL1"）
+├── content_index.bin    # 内容索引（magic "MECI" v5，含文件修改时间与变更时间）
+├── content_index.bin.config # 文件类型与最大文件大小
+├── content_index.wal    # 内容 WAL（magic "CWL1" v3）
 └── maceverything.lock   # 单实例锁（flock）
 ```
 
@@ -587,7 +588,7 @@ Phase 2 是最耗时的部分（可能数秒），但不持有任何锁，查询
 | 端点 | 方法 | 参数 | 说明 |
 |------|------|------|------|
 | `/api/search` | GET | `q`(关键词), `limit`(数量) | 文件名搜索 |
-| `/api/search/content` | GET | `q`(关键词), `limit`(数量) | 内容搜索 |
+| `/api/search/content` | GET | `q`(关键词), `limit`(默认 100，最多 200) | 内容搜索 |
 | `/api/recent` | GET | `limit`(数量) | 最近修改的文件 |
 | `/api/status` | GET | — | 扫描/同步/监控状态 |
 | `/api/memory` | GET | — | 内存占用拆分 |
@@ -596,7 +597,7 @@ Phase 2 是最耗时的部分（可能数秒），但不持有任何锁，查询
 | `/api/content/rebuild` | POST | — | 重建内容索引 |
 | `/api/content/config` | GET/POST | JSON body | 内容索引配置 |
 
-**响应格式**：JSON，包含 `queryTimeMs` 字段显示查询耗时。
+响应采用 JSON。文件名查询返回 `queryTimeMs`。内容查询返回 `results` 和 `count`。
 
 **安全**：
 - 仅绑定 127.0.0.1
@@ -604,7 +605,7 @@ Phase 2 是最耗时的部分（可能数秒），但不持有任何锁，查询
 - 严格校验 Host，并拒绝所有带 Origin 的浏览器请求
 - 5 秒 `SO_RCVTIMEO` 超时
 - 64KB 请求体上限
-- API 单次请求上限 10,000；GUI 文件名查询上限默认为 10,000、可配置到 100,000；内容查询默认 200，并有独立上限设置
+- HTTP 文件名查询最多返回 10,000 条。桌面端文件名查询上限默认为 10,000 条，可配置到 100,000 条。桌面端内容查询上限默认为 200 条，可在搜索设置中调整。
 - 端口冲突自动重试（最多 5 次）
 
 ### 8.2 MCP Server

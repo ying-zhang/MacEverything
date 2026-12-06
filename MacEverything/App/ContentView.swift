@@ -1,8 +1,35 @@
 import SwiftUI
 import Quartz
 
+private struct SearchModeButtonStyle: ButtonStyle {
+    let color: Color
+    @State private var isHovered = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(color)
+            .background {
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(color.opacity(configuration.isPressed ? 0.24 : (isHovered ? 0.17 : 0.09)))
+            }
+            .overlay {
+                RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(color.opacity(isHovered || configuration.isPressed ? 0.7 : 0.35))
+            }
+            .contentShape(RoundedRectangle(cornerRadius: 8))
+            .scaleEffect(configuration.isPressed ? 0.96 : 1)
+            .onHover { isHovered = $0 }
+            .animation(.easeOut(duration: 0.12), value: isHovered)
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+    }
+}
+
 struct ContentView: View {
-    @StateObject private var viewModel = SearchViewModel()
+    @StateObject private var viewModel: SearchViewModel
+
+    init(initialMode: SearchMode? = nil) {
+        _viewModel = StateObject(wrappedValue: SearchViewModel(initialMode: initialMode))
+    }
     @StateObject private var columnLayout = ResultColumnLayout()
     @ObservedObject private var service = SearchServiceModel.shared
     @ObservedObject private var searchOptions = SearchOptions.shared
@@ -19,7 +46,69 @@ struct ContentView: View {
     @State private var resultAreaWidth: CGFloat = 800
     @State private var inspectorVisibilityOverride: Bool?
 
-    var body: some View {
+    private var searchModeColor: Color {
+        viewModel.isContentSearch ? .purple : .blue
+    }
+
+    private var searchModeButton: some View {
+        Button {
+            changeSearchMode(viewModel.searchInput.mode == .content ? .filename : .content)
+        } label: {
+            ZStack {
+                Path { path in
+                    path.move(to: CGPoint(x: 19, y: 38))
+                    path.addLine(to: CGPoint(x: 38, y: 19))
+                }
+                .stroke(lineWidth: 1)
+                .opacity(0.45)
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: viewModel.isContentSearch ? 11 : 23, weight: .medium))
+                    .offset(x: viewModel.isContentSearch ? 12 : -4,
+                            y: viewModel.isContentSearch ? 12 : -4)
+                    .opacity(viewModel.isContentSearch ? 0.65 : 1)
+                Image(systemName: "doc.text")
+                    .font(.system(size: viewModel.isContentSearch ? 23 : 11, weight: .medium))
+                    .offset(x: viewModel.isContentSearch ? -4 : 12,
+                            y: viewModel.isContentSearch ? -4 : 12)
+                    .opacity(viewModel.isContentSearch ? 1 : 0.65)
+            }
+            .frame(width: 42, height: 42)
+        }
+        .buttonStyle(SearchModeButtonStyle(color: searchModeColor))
+        .help(viewModel.isContentSearch
+              ? L10n.tr("Searching file contents. Click to search filenames; right-click for settings.")
+              : L10n.tr("Searching filenames. Click to search file contents; right-click for settings."))
+        .accessibilityLabel(L10n.tr("Switch Search Mode"))
+        .accessibilityValue(viewModel.searchInput.mode.title)
+        .accessibilityIdentifier("searchModeButton")
+        .contextMenu {
+            ForEach(SearchMode.allCases) { mode in
+                Button {
+                    changeSearchMode(mode)
+                } label: {
+                    if viewModel.searchInput.mode == mode {
+                        Label(mode.title, systemImage: "checkmark")
+                    } else {
+                        Text(mode.title)
+                    }
+                }
+            }
+            Divider()
+            Button(L10n.tr("Open Content Search Settings")) {
+                GeneralSettingsWindowController.shared.showContentSettings()
+            }
+            Button(L10n.tr("Shortcut Settings...")) {
+                ShortcutSettingsWindowController.shared.showWindow()
+            }
+        }
+    }
+
+    private func changeSearchMode(_ mode: SearchMode) {
+        viewModel.setSearchMode(mode)
+        searchFieldFocusRequest += 1
+    }
+
+    private var searchLayout: some View {
         VStack(spacing: 0) {
             WindowReader { window in
                 hostWindow = window
@@ -36,18 +125,18 @@ struct ContentView: View {
 
             // Search bar (Alfred-style)
             HStack(spacing: 12) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 26, weight: .medium))
-                    .foregroundColor(.blue)
+                searchModeButton
                 HighlightedSearchField(
                     text: $viewModel.searchText,
-                    placeholder: settings.contentIndexingEnabled
-                        ? L10n.tr("Search filenames (Chinese initials supported; Cmd+N for new tab; infile: for content)")
-                        : L10n.tr("Search filenames (Chinese initials supported; Cmd+N for new tab)"),
+                    placeholder: viewModel.isContentSearch
+                        ? L10n.tr(settings.contentSearchIncludesFilenames
+                                  ? "Search filenames and indexed contents…"
+                                  : "Search indexed file contents…")
+                        : L10n.tr("Search filenames…"),
                     ghostSuggestion: viewModel.ghostSuggestion,
                     isFocused: $isSearchFieldFocused,
                     onTab: {
-                        if viewModel.ghostSuggestion != nil {
+                        if viewModel.searchInput.mode == .filename, viewModel.ghostSuggestion != nil {
                             viewModel.acceptGhostSuggestion()
                             return true
                         }
@@ -60,7 +149,7 @@ struct ContentView: View {
                         viewModel.requestRenameForSelected()
                     },
                     onArrowDown: {
-                        guard !viewModel.isContentSearch, !viewModel.displayItems.isEmpty else { return false }
+                        guard !viewModel.displayItems.isEmpty else { return false }
                         resultListFocused = true
                         return true
                     },
@@ -74,7 +163,18 @@ struct ContentView: View {
                     viewModel.onSearchTextChanged()
                     updateSearchWindowTitle()
                 }
-                SearchOptionBadges(options: searchOptions)
+                if viewModel.isContentSearch {
+                    Toggle(L10n.tr("Include filenames"), isOn: $settings.contentSearchIncludesFilenames)
+                        .toggleStyle(.checkbox)
+                        .controlSize(.small)
+                        .font(.caption)
+                        .fixedSize()
+                        .help(L10n.tr("Combines matches from indexed file contents and filenames. Each uses its configured search folders."))
+                        .accessibilityLabel(L10n.tr("Also match filenames in content search"))
+                        .accessibilityIdentifier("contentSearchIncludesFilenamesToggle")
+                } else {
+                    SearchOptionBadges(options: searchOptions)
+                }
                 Button {
                     NSApp.activate(ignoringOtherApps: true)
                     GeneralSettingsWindowController.shared.showWindow()
@@ -105,12 +205,28 @@ struct ContentView: View {
             .cornerRadius(10)
             .overlay(
                 RoundedRectangle(cornerRadius: 10)
-                    .stroke(Color.blue, lineWidth: 2)
+                    .stroke(searchModeColor, lineWidth: 2)
             )
             .padding(.horizontal, 8)
             .padding(.top, 8)
 
-            if !viewModel.isContentSearch {
+            if viewModel.isContentSearch && service.isContentIndexing {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(L10n.tr("Content index is building..."))
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    Button(L10n.tr("Index Scope…")) {
+                        GeneralSettingsWindowController.shared.showContentSettings()
+                    }
+                    .buttonStyle(.borderless)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 6)
+            }
+
+            Group {
                 QuickFilterBar(
                     quickFilter: $viewModel.quickFilter,
                     pathFilter: $viewModel.pathFilter,
@@ -163,8 +279,8 @@ struct ContentView: View {
                         .foregroundColor(.secondary)
                     Spacer()
                 }
-            } else if viewModel.isContentSearch {
-                // Content search results
+            } else if viewModel.isContentSearch && (viewModel.contentSearchUnavailable || viewModel.contentKeyword.isEmpty || viewModel.displayItems.isEmpty || viewModel.contentQueryState == .tooShort || viewModel.contentQueryState == .awaitingSubmit) {
+                // Content search empty states
                 if viewModel.contentSearchUnavailable {
                     VStack(spacing: 8) {
                         Spacer()
@@ -176,9 +292,42 @@ struct ContentView: View {
                         Text(L10n.tr("Enable text content indexing in Settings to use content search."))
                             .font(.caption)
                             .foregroundColor(.secondary)
+                        Button(L10n.tr("Open Content Search Settings")) {
+                            GeneralSettingsWindowController.shared.showContentSettings()
+                        }
                         Spacer()
                     }
-                } else if viewModel.contentResults.isEmpty && !viewModel.contentKeyword.isEmpty && service.scanComplete {
+                } else if viewModel.contentQueryState == .tooShort {
+                    VStack(spacing: 8) {
+                        Spacer()
+                        Text(L10n.tr("Short content keywords are disabled. Enable them in Search settings or enter a longer keyword."))
+                            .foregroundColor(.secondary)
+                        Spacer()
+                    }
+                } else if viewModel.contentQueryState == .awaitingSubmit {
+                    VStack {
+                        Spacer()
+                        Text(L10n.tr("Press Return to search file contents"))
+                            .foregroundColor(.secondary)
+                        Spacer()
+                    }
+                } else if viewModel.contentQueryState == .updatingIndex {
+                    VStack(spacing: 8) {
+                        Spacer()
+                        Text(L10n.tr("The search index is updating."))
+                            .foregroundColor(.secondary)
+                        Button(L10n.tr("Retry Search")) { viewModel.submitSearch() }
+                        Spacer()
+                    }
+                } else if viewModel.contentQueryState.isSearching && viewModel.displayItems.isEmpty {
+                    VStack(spacing: 8) {
+                        Spacer()
+                        ProgressView()
+                        Text(L10n.tr("Searching file contents..."))
+                            .foregroundColor(.secondary)
+                        Spacer()
+                    }
+                } else if viewModel.displayItems.isEmpty && !viewModel.contentKeyword.isEmpty && service.scanComplete {
                     VStack(spacing: 8) {
                         Spacer()
                         if service.isContentIndexing {
@@ -201,10 +350,21 @@ struct ContentView: View {
                                 .font(.system(size: 36))
                                 .foregroundColor(.secondary.opacity(0.5))
                                 .padding(.bottom, 4)
-                            Text(L10n.tr("No content matches found"))
+                            Text(L10n.tr(settings.contentSearchIncludesFilenames ? "No results found" : "No content matches found"))
                                 .foregroundColor(.secondary)
+                            if viewModel.quickFilter != .all || viewModel.advancedFilters.activeFilterCount > 0 || !viewModel.pathFilter.isEmpty {
+                                Button(L10n.tr("Clear Filters")) {
+                                    viewModel.quickFilter = .all
+                                    viewModel.advancedFilters = AdvancedFilterState()
+                                    viewModel.pathFilter = ""
+                                }
+                            } else {
+                                Button(L10n.tr("Check Index Scope")) {
+                                    GeneralSettingsWindowController.shared.showContentSettings()
+                                }
+                            }
                             if service.contentIndexedCount == 0 {
-                                Text(L10n.tr("No files indexed. Configure extensions in Content Settings."))
+                                Text(L10n.tr("No files indexed. Configure folders and file types in Content Search settings."))
                                     .font(.caption)
                                     .foregroundColor(.secondary)
                             }
@@ -214,30 +374,10 @@ struct ContentView: View {
                 } else if viewModel.contentKeyword.isEmpty {
                     VStack {
                         Spacer()
-                        Text(L10n.tr("Type a keyword after infile: to search file contents"))
+                        Text(L10n.tr("Enter a keyword to search indexed file contents"))
                             .foregroundColor(.secondary)
                         Spacer()
                     }
-                } else {
-                    ScrollView {
-                        LazyVStack(spacing: 0) {
-                            ForEach(viewModel.contentResults) { item in
-                                ContentResultRow(item: item, hints: viewModel.highlightHints,
-                                    onDelete: {
-                                        viewModel.removeContentItem(id: item.id)
-                                    })
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 2)
-                            }
-                            if viewModel.contentResults.count < viewModel.totalMatches {
-                                ProgressView()
-                                    .padding()
-                                    .onAppear { viewModel.loadMoreContent() }
-                            }
-                        }
-                    }
-                    .id(scrollViewID)
-                    .accessibilityIdentifier("contentResultsList")
                 }
             } else if viewModel.displayItems.isEmpty && !viewModel.searchText.isEmpty && service.scanComplete {
                 VStack {
@@ -248,6 +388,15 @@ struct ContentView: View {
                     Spacer()
                 }
             } else {
+                if viewModel.isContentSearch && viewModel.contentQueryState.isSearching {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text(L10n.tr("Searching... Previous results are shown until the search finishes."))
+                            .font(.caption).foregroundColor(.secondary)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 12).padding(.vertical, 6)
+                }
                 if viewModel.showingRecent && !viewModel.displayItems.isEmpty {
                     HStack {
                         HStack(spacing: 4) {
@@ -282,10 +431,10 @@ struct ContentView: View {
                     ScrollView {
                         if settings.resultDisplayMode == .list {
                         LazyVStack(spacing: 0) {
-                            ForEach(viewModel.displayItems) { item in
+                            ForEach(Array(viewModel.displayItems.enumerated()), id: \.element.id) { index, item in
                                 ResultRow(
                                     item: item,
-                                    hints: viewModel.highlightHints,
+                                    hints: viewModel.contentSnippet(for: item) != nil ? [] : viewModel.highlightHints,
                                     isSelected: viewModel.selectedItemIDs.contains(item.id),
                                     requestedRename: viewModel.renameRequestedItemID == item.id,
                                     selectedItems: selectedItems,
@@ -304,7 +453,10 @@ struct ContentView: View {
                                         for id in ids {
                                             viewModel.removeItemFromResults(id: id)
                                         }
-                                    }
+                                    },
+                                    contentSnippet: viewModel.contentSnippet(for: item),
+                                    contentHints: viewModel.highlightHints,
+                                    isAlternate: !index.isMultiple(of: 2)
                                 )
                                     .environmentObject(columnLayout)
                                     .padding(.horizontal, 8)
@@ -322,7 +474,7 @@ struct ContentView: View {
                             ForEach(viewModel.displayItems) { item in
                                 ResultGridCell(
                                     item: item,
-                                    hints: viewModel.highlightHints,
+                                    hints: viewModel.contentSnippet(for: item) != nil ? [] : viewModel.highlightHints,
                                     isSelected: viewModel.selectedItemIDs.contains(item.id),
                                     selectedItems: selectedItems,
                                     onSelect: { extending, toggling in
@@ -334,7 +486,9 @@ struct ContentView: View {
                                         for id in ids {
                                             viewModel.removeItemFromResults(id: id)
                                         }
-                                    }
+                                    },
+                                    contentSnippet: viewModel.contentSnippet(for: item),
+                                    contentHints: viewModel.highlightHints
                                 )
                                 .id(item.id)
                             }
@@ -356,7 +510,7 @@ struct ContentView: View {
                         }
                     }
                     .id(scrollViewID)
-                    .accessibilityIdentifier("fileResultsList")
+                    .accessibilityIdentifier(viewModel.isContentSearch ? "contentResultsList" : "fileResultsList")
                     .animation(.easeInOut(duration: 0.25), value: viewModel.showingRecent)
                     .background(
                         ResultListKeyHandler(
@@ -411,13 +565,27 @@ struct ContentView: View {
         }
         .frame(minWidth: 760, minHeight: 400)
         .background(theme.resolvedBackgroundColor)
+    }
+
+    private var modeBinding: Binding<SearchMode> {
+        Binding(get: { viewModel.searchInput.mode }, set: { changeSearchMode($0) })
+    }
+
+    private var searchScene: some View {
+        searchLayout
+        .focusedSceneValue(\.searchMode, modeBinding)
         .focusedSceneValue(\.exportSearchResults) {
-            showingExport = true
+            if viewModel.canExportSearchResults { showingExport = true }
         }
-        .focusedSceneValue(\.canExportSearchResults, viewModel.totalMatches > 0)
+        .focusedSceneValue(\.canExportSearchResults, viewModel.canExportSearchResults)
         .focusedSceneValue(\.toggleInformationPanel, toggleInspector)
         .focusedSceneValue(\.informationPanelVisible, inspectorIsVisible(for: resultAreaWidth))
+    }
+
+    var body: some View {
+        searchScene
         .onAppear {
+            viewModel.onSearchTextChanged()
             updateSearchWindowTitle()
         }
         .onDisappear {
@@ -435,6 +603,15 @@ struct ContentView: View {
             guard let window = notification.object as? NSWindow,
                   hostWindow === window else { return }
             restoreSearchFocus()
+        }
+        .onChange(of: settings.contentSearchIncludesFilenames) {
+            viewModel.onContentFilenameMatchingChanged()
+        }
+        .onChange(of: settings.allowShortContentQueries) {
+            if viewModel.isContentSearch { viewModel.onSearchTextChanged() }
+        }
+        .onChange(of: settings.contentIndexingEnabled) {
+            viewModel.onSearchTextChanged()
         }
         .onChange(of: viewModel.quickFilter) {
             viewModel.onQuickFilterChanged()
@@ -530,7 +707,7 @@ private struct SearchStatusBar: View {
     @State private var showingAdvancedFilters = false
 
     var body: some View {
-        let advancedFiltersDisabled = !service.scanComplete || viewModel.isContentSearch
+        let advancedFiltersDisabled = !service.scanComplete
 
         HStack(spacing: 8) {
             HStack(spacing: 8) {
@@ -562,11 +739,12 @@ private struct SearchStatusBar: View {
                             .fontWeight(.medium)
                     }
 
-                    Text(L10n.tr("%d files indexed (memory %@)",
+                    Text(L10n.tr("%d indexed items (memory %@)",
                                  Int(service.totalRecords),
                                  formattedIndexMemory(service.indexMemoryBytes)))
                         .foregroundColor(.secondary)
                         .accessibilityIdentifier("indexedCount")
+                        .help(L10n.tr("Includes items in the filename and content search scopes."))
 
                     if service.isContentIndexing, let progress = service.contentIndexProgress {
                         separator
@@ -576,7 +754,13 @@ private struct SearchStatusBar: View {
                             .foregroundColor(.orange)
                     }
 
-                    if viewModel.totalMatches > 0 {
+                    if viewModel.isContentSearch && viewModel.contentQueryState.isSearching {
+                        separator
+                        ProgressView().controlSize(.small)
+                        Text(L10n.tr("Searching file contents..."))
+                            .foregroundColor(.secondary)
+                    } else if viewModel.totalMatches > 0 &&
+                                (!viewModel.isContentSearch || viewModel.contentQueryState == .complete) {
                         separator
                         resultSummary
                             .foregroundColor(.secondary)
@@ -601,7 +785,7 @@ private struct SearchStatusBar: View {
                 }
                 .buttonStyle(.borderless)
                 .help(L10n.tr("Export Search Results"))
-                .disabled(viewModel.totalMatches == 0)
+                .disabled(!viewModel.canExportSearchResults)
                 .popover(isPresented: $showingExport, arrowEdge: .bottom) {
                     SearchResultExportPopover(viewModel: viewModel)
                 }
@@ -649,7 +833,6 @@ private struct SearchStatusBar: View {
         .padding(.vertical, 4)
         .frame(minHeight: 30)
         .background(Color(nsColor: .controlBackgroundColor))
-        .accessibilityIdentifier("statusBar")
     }
 
     @ViewBuilder
